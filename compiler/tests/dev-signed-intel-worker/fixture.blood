@@ -1,0 +1,98 @@
+/// Fixed publisher/test runtime owned by the regression suite, never production code.
+namespace blood.dev_arm64;
+
+fn fixture_neg(mut b:std.bytes.Bytes, m:Mach, file:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let _=sign_image(mut b,m.limit,m.got,ZeroSpan{})
+    std.sys.Fs.write(file,b.clone().into_vec())?
+}
+pub fn worker_make(root:str) -> u8 {
+    provide {std.sys.Host,std.os.Libc} {
+        try {
+            let p=Provisioned{dir:root.clone(),exports:["blood_dev_run"]}
+            let (image,b)=materialize(intel_test_objects(),p,"cold.macho",.Intel)?
+            let m=image.mach
+            let _=sign_image(mut b,m.limit,m.got,untouched_reserve(image))
+            std.sys.Fs.write("cold.macho",b.clone().into_vec())?
+            let st=std.sys.Fs.lstat("cold.macho")?
+            image.inode=st.inode;image.modified=st.modified.ns
+            std.sys.Fs.write("warm.macho",b.clone().into_vec())?
+            let tx=transaction(image)
+            let add=intel_test_obj("_added",[0xe9u8,0,0,0,0],[intel_test_reloc(1,"_value",.Plt32)])
+            stage_batch(mut tx,mut image,[intel_test_value(42,128),add],.Intel)?
+            let tm=PatchTimes{}; let _=patch_clone("warm.macho",image,tx.edits,mut tx.stats,mut tm)?
+            if !tx.stats.overflowed_slot || tx.stats.functions_compiled!=2 || tx.stats.pages_rehashed==0{return 73u8}
+            // All structurally invalid specimens below except 'bad-signature'
+            // receive a *valid* fresh signature from the real compiler writer.
+            let x=b.clone();x.put_u64_le(m.got,0);fixture_neg(mut x,m,"bad-bind")?
+            let y=b.clone();y.put_u64_le(m.got+8*image.imports.names.len(),0);fixture_neg(mut y,m,"bad-rebase")?
+            let q=b.clone();q.put_u16_le(m.link+78,8u16);fixture_neg(mut q,m,"bad-page")?
+            let z=b.clone();let io=std.bytes.load_u32_le(b.view_of(),m.link+8).to_u64()
+            let ord=std.bytes.load_u32_le(b.view_of(),m.link+io)
+            z.put_u32_le(m.link+io,(ord & 0xffff_fe00u32)|3u32);fixture_neg(mut z,m,"bad-ordinal")?
+            let bad=b.clone();bad.put_u64_le(m.got,42)
+            std.sys.Fs.write("bad-signature",bad.into_vec())?
+            let dig=runtime_digest("$root/$DEV_DYLIB")?
+            write_packet("$root/receipt",ProviderReceipt{hash:"c0ffee",digest:dig,exports:["blood_dev_run"]})?
+            0u8
+        } catch { _=>74u8 }
+    }
+}
+
+pub fn strict_negative_files() -> u8 {
+    provide {std.sys.Host,std.os.Libc} {
+        let n:Vec<str>=["bad-bind","bad-rebase","bad-page","bad-ordinal","bad-signature"]
+        let msg:Vec<str>=["invalid Intel JIT bind or rebase","invalid Intel JIT bind or rebase","invalid Intel JIT chain page","invalid Intel JIT import record","invalid selected image signature"]
+        for i in 0..n.len(){
+            let d=std.sys.Fs.read_regular_bounded_nofollow(n[i],blood.dev.INTEL_SNAPSHOT_LIMIT) ?? return 66u8
+            let e=check_worker_layout(d.view_of(),std.enc.hex_32(std.hash.blake3(d.view_of())))
+            if e!=msg[i]{std.sys.Stdio.eprintln(e);return 67u8}
+            if i<4 && (try binfmt.verify_adhoc(d.view_of())).is_err(){return 68u8}
+        }
+        let d=std.sys.Fs.read_regular_bounded_nofollow("cold.macho",blood.dev.INTEL_SNAPSHOT_LIMIT) ?? return 66u8
+        if check_worker_layout(d.view_of(),"")!="selected image digest"{return 69u8}
+        0u8
+    }
+}
+priv fn fixture_receipt(root:str,file:str) -> IntelJitReceipt needs {std.sys.Fs} fails {blood.dev.BackendFault} {
+    let p=Provisioned{dir:root.clone(),exports:["blood_dev_run"]}
+    // Build the exact typed producer plan again for this small deterministic fixture.
+    let (real,_)=materialize(intel_test_objects(),p,file,.Intel)?
+    let st=std.sys.Fs.lstat(file) ?? fail invalid("fixture stat")
+    real.inode=st.inode; real.modified=st.modified.ns
+    intel_jit_image(IntelMachImage{inner:real})?
+}
+priv fn os_window(map:IntelJitReceipt,mode:str) -> u32 needs {std.os.Libc} {
+    let c=std.sys.command(map.path)
+    c.cwd="/"; c.env=.Some(["INTEL_CASE=one"]); c.args=[mode.clone()]; c.timeout_ns=3_000_000_000u64
+    let f=c.clone(); f.args=["fail"]; let s=c.clone();s.args=["signal"];let t=c.clone();t.args=["timeout"];t.timeout_ns=100_000_000u64
+    let res=run_intel_worker_checked(map,[c.clone(),c.clone(),f,s,t],3,true)
+    match res{
+        .Declined(why)=>{let _=try std.os.eprint("$why\n"); return 0u32},.Failed(e)=>{let _=try std.os.eprint("${blood.dev.fault_text(e)}\n");return 0u32},
+        .Ran(out)=>{
+            if out.pid==std.os.current_pid() || out.outputs.len()!=5{return 0}
+            let want:u8=if mode=="warm"{42u8}else{41u8}
+            for i in 0..2u64{let v=out.outputs[i];if v.status!=.Code(0u8)||v.stdout!=[want,0u8,255u8]||v.stderr.len()!=0||v.timed_out{return 0}}
+            if out.outputs[2].status!=.Code(1u8)||!std.bytes.eq(out.outputs[2].stderr.view_of(),b"case failed")
+                ||!(out.outputs[3].status is .Signal(15u8))||out.outputs[3].timed_out||!out.outputs[4].timed_out{return 0}
+            out.pid
+        },
+    }
+}
+pub fn worker_end_to_end(root:str,native:bool)->u8{
+    provide{std.sys.Host,std.os.Libc}{
+        let c=fixture_receipt(root,"cold.macho") ?? return 80u8
+        let w=fixture_receipt(root,"warm.macho") ?? return 81u8
+        if !native {
+            if !blood.dev.intel_selected_host() && run_intel_worker_checked(c,[],1,true) is .Declined("Intel signed JIT requires Darwin x86_64"){return 0u8}
+            return 82u8
+        }
+        if !blood.dev.intel_selected_host(){return 83u8}
+        if !(run_intel_worker_checked(c,[],1,false) is .Declined("Intel JIT rejects host or FFI cases")){return 84u8}
+        let pid=os_window(c,"cold")
+        if pid==0 || os_window(w,"warm")!=pid || os_window(c,"cold")!=pid{return 85u8}
+        let bad=c.clone(); bad.inode=0
+        let cmd=std.sys.command(c.path);cmd.cwd="/";cmd.env=.Some([]);cmd.args=["fail"]
+        if !(run_intel_worker_checked(bad,[cmd],1,true) is .Declined("Intel JIT source inode changed")){return 86u8}
+        0u8
+    }
+}

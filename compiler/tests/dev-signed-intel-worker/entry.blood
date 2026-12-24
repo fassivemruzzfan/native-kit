@@ -1,0 +1,16 @@
+namespace compiler;
+pub fn main() -> u8 {
+    provide {std.sys.Host,std.os.Libc} {
+        let mode=std.sys.Env.arg(0) ?? return 90u8
+        if mode==blood.dev_arm64.INTEL_JIT_WORKER_FLAG{return blood.dev_arm64.intel_worker_main(std.os.args())}
+        let path=std.sys.Env.arg(1) ?? return 90u8
+        if mode=="make-fixtures"{return blood.dev_arm64.worker_make(path)}
+        if mode=="negative-controls"{return blood.dev_arm64.strict_negative_files()}
+        if mode=="native-worker" || mode=="decline-nondarwin"{return blood.dev_arm64.worker_end_to_end(path,mode=="native-worker")}
+        if mode!="fixture"{return 90u8}
+        let warm=std.sys.Env.arg(2) ?? return 90u8;let so=std.sys.Env.arg(3) ?? return 90u8
+        let fd=std.num.parse_i32(std.sys.Env.arg(4) ?? "") ?? return 90u8
+        let why=blood.dev_arm64.signed_fixture_case(path,warm,so,fd)
+        if why!=""{std.sys.Stdio.eprintln(why);return 92u8};0u8
+    }
+}

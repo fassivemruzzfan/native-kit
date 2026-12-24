@@ -1,0 +1,550 @@
+diff --git a/compiler/dev_arm64/channel.blood b/compiler/dev_arm64/channel.blood
+index 8b1f29b..82d298f 100644
+--- a/compiler/dev_arm64/channel.blood
++++ b/compiler/dev_arm64/channel.blood
+@@ -46,7 +46,8 @@ priv fn stat_worker_dylib(
+ priv fn worker_path_for(exe: str, root: str, quiet: bool, one_shot: bool) -> str needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+     // Replacing either executable or provider retires its worker even when
+     // the path was reused. Edits confined to the arm64 image reuse the PID.
+-    let key = std.hash.Blake3.derive_key("blood.dev.arm64.worker.v3")
++    let domain = if blood.dev.intel_selected_host() { "blood.dev.intel.signed-worker.endpoint.v1" } else { "blood.dev.arm64.worker.v3" }
++    let key = std.hash.Blake3.derive_key(domain)
+     hash_input(mut key, quiet)
+     if one_shot { hash_input(mut key, "one-shot") }
+     hash_worker_component(mut key, exe, stat_worker_exe(exe)?)
+@@ -174,6 +175,8 @@ priv enum PrecommitReply {
+ 
+ priv fn serve_case_batch(
+     mut arena: JitArena,
++    mut intel: IntelJitGeneration,
++    p: Option<IntelWorkerProvider>,
+     fd: i32,
+     one_shot: bool,
+     endpoint: str,
+@@ -182,8 +185,18 @@ priv fn serve_case_batch(
+     mut retired: bool,
+ ) needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+     if !worker_peer(fd) { fail io_fault("test worker peer") }
+-    let batch: WorkerBatch = receive(fd, 5000)?
+-    let cmds = match (try prepare_cases(mut arena, batch)) {
++    // Select the decoder by the verified process architecture/worker setup,
++    // never by a tag sent by the untrusted peer. ARM packets remain unchanged.
++    let prepared: Result<(u64,Vec<std.sys.Command>,u64),blood.dev.BackendFault> = if p is .Some(provider) {
++        let b:IntelWorkerBatch=receive(fd,5000)?
++        try intel_prepare_window(mut intel,provider,b)
++    } else {
++        let batch:WorkerBatch=receive(fd,5000)?
++        match (try prepare_cases(mut arena,batch)) {
++            .Ok(cmds) => .Ok((arena.base+arena.main,cmds,batch.width)), .Err(e)=>.Err(e),
++        }
++    }
++    let (entry,cmds,width) = match prepared {
+         .Ok(c) => c
+         .Err(e) => {
+             let reason = blood.dev.fault_text(e)
+@@ -213,9 +226,10 @@ priv fn serve_case_batch(
+     if one_shot { retire_listener_fd(endpoint, own_ino, WORKER_FD, mut retired) }
+     // The client sends nothing after the commit packet until we reply, so watching `fd` aborts
+     // immediately if the driver dies mid-batch; the `.Io` error triggers listener retirement.
+-    let reply = try { blood.dev.run_cases(arena.base + arena.main, cmds, batch.width, fd)? } catch {
++    let reply = try { blood.dev.run_cases(entry, cmds, width, fd)? } catch {
+         blood.dev.Fallback { reason } => fail io_fault(reason),
+     }
++    if p is .Some(provider) { if !provider_still_pinned(provider.pin) { fail invalid("Intel JIT provider changed after case commit") } }
+     send_reply(fd, reply)?
+ }
+ 
+@@ -251,8 +265,13 @@ priv fn serve(exe: str, root: str, endpoint: str) needs { std.os.Libc, std.sys.F
+     if std.sys.stat_ino(own) != expected_ino { fail io_fault("worker endpoint replaced before start") }
+     own_ino = expected_ino
+     has_ino = true
+-    let arena = open_arena(root)?
+-    defer close_arena(arena)
++    let native_intel=blood.dev.intel_selected_host()
++    let arena=if native_intel { JitArena{base:0,system:0,runtime:0,root:""} } else { open_arena(root)? }
++    defer { if !native_intel { close_arena(arena) } }
++    let intel=IntelJitGeneration{}
++    defer { if intel.active is .Some(installed) { intel_unmap_program(installed) } }
++    let provider:Option<IntelWorkerProvider>=if native_intel { .Some(open_intel_worker_provider(root)?) } else { .None }
++    defer { match move provider { .Some(p)=>close_intel_worker_provider(move p),.None=>() } }
+     // LIFO: runs before `close_arena(arena)` so clients never queue while `dlclose`/`munmap` run.
+     defer retire_listener_fd(endpoint, own_ino, WORKER_FD, mut retired)
+     // Each installation happens strictly between completed batches. The
+@@ -274,7 +293,7 @@ priv fn serve(exe: str, root: str, endpoint: str) needs { std.os.Libc, std.sys.F
+         // for the commit is local to this peer. Preparation can only leave
+         // a complete installation. Never retry a submitted batch.
+         let committed = false
+-        if (try serve_case_batch(mut arena, fd, idle_ms == 0, endpoint, own_ino, mut committed, mut retired)) is .Err(e) {
++        if (try serve_case_batch(mut arena, mut intel, provider, fd, idle_ms == 0, endpoint, own_ino, mut committed, mut retired)) is .Err(e) {
+             let keep_alive = !committed && e is .Io
+             // On exiting errors, retire the listener BEFORE closing `fd` so the client waking on
+             // EOF cannot queue into our dying listener socket.
+@@ -290,7 +309,21 @@ priv fn serve(exe: str, root: str, endpoint: str) needs { std.os.Libc, std.sys.F
+ }
+ 
+ pub fn worker_main(args: Vec<str>) -> u8 {
+-    if !arm64_worker_host() || args.len() != 3 { return 2 }
++    if !arm64_worker_host() || args.len()!=3 || args[0]!=WORKER_FLAG { return 2 }
++    darwin_worker_main(args)
++}
++
++pub fn intel_worker_main(args:Vec<str>) -> u8 {
++    if !blood.dev.intel_selected_host() || args.len()!=3 || args[0]!=INTEL_JIT_WORKER_FLAG { return 2 }
++    provide { std.sys.SystemEnv } {
++        for e in std.sys.Env.vars_bytes() {
++            let k = std.bytes.to_str(e.key.view_of()) ?? return 2u8
++            if k.starts_with("DYLD_") || k=="LD_PRELOAD" || k=="LD_LIBRARY_PATH" {return 2u8}
++        }
++    }
++    darwin_worker_main(args)
++}
++priv fn darwin_worker_main(args:Vec<str>) -> u8 {
+     provide { std.os.Libc, std.sys.SystemFs, std.sys.ProcSys } {
+         // Detach via double-fork before `dlopen` or mapping the arena so `spawn_worker_with_ino`
+         // can reap the intermediate child immediately and init reaps the supervisor on idle exit.
+@@ -311,7 +344,8 @@ priv fn reap_child(pid: i32) -> i32 needs { std.sys.ProcSys } fails { blood.dev.
+ 
+ priv fn spawn_worker_with_ino(listener: i32, exe: str, root: str, path: str, quiet: bool, idle_ms: i32, expected_ino: Option<u64>) needs { std.sys.ProcSys } fails { blood.dev.BackendFault } {
+     if !(std.os.target() is .MacOs) { fail blood.dev.BackendFault.Unsupported("Darwin test worker") }
+-    let argv: Vec<str> = [exe.clone(), WORKER_FLAG.clone(), root.clone(), path.clone()]
++    let flag=if blood.dev.intel_selected_host() { INTEL_JIT_WORKER_FLAG } else { WORKER_FLAG }
++    let argv: Vec<str> = [exe.clone(), flag.clone(), root.clone(), path.clone()]
+     // Crash handlers read this once at library initialization, before the
+     // per-case environment exists. Do not mix the two modes in one worker.
+     let env: Vec<str> = if quiet { ["BLOOD_BACKTRACE=0", "BLOOD_WORKER_IDLE_MS=$idle_ms"] } else { ["BLOOD_WORKER_IDLE_MS=$idle_ms"] }
+@@ -443,7 +477,7 @@ priv fn send_packet_timed<T: bind.Pack>(fd: i32, data: T, ms: u64) needs { std.o
+     }
+ }
+ 
+-priv fn precommit_handshake(fd: i32, batch: WorkerBatch) -> PrecommitReply needs { std.os.Libc } fails { blood.dev.BackendFault } {
++priv fn precommit_handshake<T:bind.Pack>(fd: i32, batch: T) -> PrecommitReply needs { std.os.Libc } fails { blood.dev.BackendFault } {
+     send_packet_timed(fd, batch, PRECOMMIT_SEND_MS)?
+     receive<PrecommitReply>(fd, 15000)?
+ }
+@@ -498,7 +532,7 @@ priv fn interpret_precommit(reused: bool, res: Result<PrecommitReply, blood.dev.
+     }
+ }
+ 
+-priv fn attempt_precommit(fd: i32, path: str, ino: u64, reused: bool, batch: WorkerBatch) -> HandshakeOutcome needs { std.os.Libc } {
++priv fn attempt_precommit<T:bind.Pack>(fd: i32, path: str, ino: u64, reused: bool, batch: T) -> HandshakeOutcome needs { std.os.Libc } {
+     let (outcome, unlink) = interpret_precommit(reused, try precommit_handshake(fd, batch))
+     if outcome is .Ready { return .Ready }
+     std.sys.close_raw(fd)
+@@ -508,9 +542,9 @@ priv fn attempt_precommit(fd: i32, path: str, ino: u64, reused: bool, batch: Wor
+ 
+ priv fn should_reuse_worker(idle_ms: i32) -> bool { idle_ms > 0i32 }
+ 
+-priv fn reserve_worker(exe: str, path: str, batch: WorkerBatch, quiet: bool, idle_ms: i32) -> ReserveResult needs { std.os.Libc } {
++priv fn reserve_worker<T:bind.Pack>(exe: str, path: str, root: str, batch: T, quiet: bool, idle_ms: i32) -> ReserveResult needs { std.os.Libc } {
+     let allow_reuse = should_reuse_worker(idle_ms)
+-    let (fd, reused, ino) = match (try dial_or_start_with_idle(exe, batch.image.imports.rpath, path, quiet, allow_reuse, idle_ms)) {
++    let (fd, reused, ino) = match (try dial_or_start_with_idle(exe, root, path, quiet, allow_reuse, idle_ms)) {
+         .Ok(conn) => conn
+         .Err(e) => return .Declined(blood.dev.fault_text(e))
+     }
+@@ -523,7 +557,7 @@ priv fn reserve_worker(exe: str, path: str, batch: WorkerBatch, quiet: bool, idl
+             // release) and fail before commit with EOF, write error, write/read deadline, or a
+             // transient preparation `.Io`. Retry once with a fresh unlink, listen, and spawn under
+             // the caller's held `.jobs.lock`.
+-            let (fresh_fd, _, fresh_ino) = match (try dial_or_start_with_idle(exe, batch.image.imports.rpath, path, quiet, false, idle_ms)) {
++            let (fresh_fd, _, fresh_ino) = match (try dial_or_start_with_idle(exe, root, path, quiet, false, idle_ms)) {
+                 .Ok(conn) => conn
+                 .Err(e2) => return .Declined(blood.dev.fault_text(e2))
+             }
+@@ -670,6 +704,30 @@ pub fn run_worker_checked(image: JitImage, cmds: Vec<std.sys.Command>, width: u6
+     let batch_image = image.clone()
+     batch_image.imports.rpath = rpath.clone()
+     let batch = WorkerBatch { image: batch_image, cases, width }
++    submit_worker_window(rpath,batch,expected,limit_ms,quiet,idle_ms)
++}
++
++/// Only the selected-test driver supplies 'isolated' from compiler effect analysis.
++/// Do not silently execute a standalone snapshot when a strict request declines.
++pub fn run_intel_worker_checked(image:IntelJitReceipt, cmds:Vec<std.sys.Command>, width:u64, isolated:bool) -> RunWorkerResult needs {std.os.Libc} {
++    if !blood.dev.intel_selected_host() {return .Declined("Intel signed JIT requires Darwin x86_64")}
++    if !isolated {return .Declined("Intel JIT rejects host or FFI cases")}
++    if image.schema!=INTEL_JIT_SCHEMA || image.digest.len!=64 || width==0 || width>64 || cmds.len()==0 || cmds.len()>256 {return .Declined("invalid Intel JIT receipt or window")}
++    let root=normalize_worker_rpath(image.root) ?? return .Declined("invalid Intel JIT provider path")
++    if root!=image.root {return .Declined("noncanonical Intel JIT provider path")}
++    let quiet=provide { std.sys.SystemEnv } { (std.sys.Env.var("BLOOD_BACKTRACE") ?? "")=="0" }
++    let cases:Vec<blood.dev.WorkerCase>=[]
++    for c in cmds {
++        let env=c.env ?? return .Declined("case inherits host environment")
++        if !c.cwd.starts_with("/") || env.contains("BLOOD_BACKTRACE=0")!=quiet {return .Declined("incompatible Intel JIT case environment")}
++        for e in env {if e.starts_with("DYLD_") || e.starts_with("LD_PRELOAD=") || e.starts_with("LD_LIBRARY_PATH=") {return .Declined("Intel JIT case overrides loader")}}
++        cases.push(blood.dev.WorkerCase{args:c.args.clone(),cwd:c.cwd.clone(),env:env.clone(),timeout_ns:c.timeout_ns})
++    }
++    let n=cases.len(); let limit=batch_reply_limit_ms(cases)
++    let b=IntelWorkerBatch{schema:INTEL_JIT_SCHEMA,image:image.clone(),cases,width,isolated}
++    submit_worker_window(root,b,n,limit,quiet,worker_idle_ms())
++}
++priv fn submit_worker_window<T:bind.Pack>(rpath:str,batch:T,expected:u64,limit_ms:i32,quiet:bool,idle_ms:i32) -> RunWorkerResult needs {std.os.Libc} {
+     provide { std.sys.SystemFs } {
+         let exe = std.os.self_path() ?? return .Declined("locate worker executable")
+         let one_shot = !should_reuse_worker(idle_ms)
+@@ -682,7 +740,7 @@ pub fn run_worker_checked(image: JitImage, cmds: Vec<std.sys.Command>, width: u6
+             .Ok(fd) => move fd
+             .Err(outcome) => return outcome
+         }
+-        let reserved = match reserve_worker(exe, path, batch, quiet, idle_ms) {
++        let reserved = match reserve_worker(exe, path, rpath, batch, quiet, idle_ms) {
+             .Reserved(w) => w
+             .Declined(reason) => {
+                 release_jobs_lock(move lock)
+diff --git a/compiler/dev_arm64/intel_jit_layout.blood b/compiler/dev_arm64/intel_jit_layout.blood
+new file mode 100644
+index 0000000..68e5f03
+--- /dev/null
++++ b/compiler/dev_arm64/intel_jit_layout.blood
+@@ -0,0 +1,109 @@
++/// Decoder for the Intel compiler publisher's signed executable only. This is not
++/// a general Mach-O loader. Validate the entire receipt, every proposed write
++/// and every canonical target before opening services or mapping any instructions.
++namespace blood.dev_arm64;
++
++@derive(bind.Pack)
++struct IntelJitImport { name: str, runtime: bool }
++struct IntelJitLayout {
++    root: str
++    main: u64
++    got: u64
++    data: u64
++    link: u64
++    size: u64
++    refs: u64
++    imports: Vec<IntelJitImport>
++}
++priv const JIT_PAGE: u64 = 4096
++priv const JIT_PREFERRED: u64 = 0x1_0000_0000
++
++priv fn jit_align(n: u64, page: u64) -> u64 { ((n + page - 1) / page) * page }
++priv fn jit_section(s: binfmt.Section64, seg: str, name: str, first: u64, size: u64, flags: u32) -> bool {
++    s.segment_name() == seg && s.name() == name && s.offset.to_u64() == first && s.addr == JIT_PREFERRED + first
++        && s.size == size && s.nreloc == 0 && s.reloff == 0 && s.flags == flags
++}
++priv fn jit_segment(s: binfmt.Segment64, name: str, at: u64, size: u64, prot: u32, count: u32, flags: u32) -> bool {
++    s.name() == name && s.fileoff == at && s.filesize == size && s.vmaddr == JIT_PREFERRED + at && s.vmsize == jit_align(size,JIT_PAGE)
++        && s.maxprot == prot && s.initprot == prot && s.nsects == count && s.flags == flags
++}
++/// Refuse anything that cannot have come from the fixed Intel publisher.
++fn intel_jit_layout(b: [u8], digest: str) -> IntelJitLayout fails { blood.dev.Fallback } {
++    match blood.dev.intel_snapshot_preflight(b,digest) { .Ok(_) => (), .Err(why) => fail blood.dev.Fallback { reason: why } }
++    let root = match blood.dev.intel_snapshot_provider(b) { .Ok(r) => r, .Err(why) => fail blood.dev.Fallback { reason: why } }
++    let f = binfmt.parse_macho64(b) ?? fail blood.dev.Fallback { reason: "invalid Intel JIT Mach-O" }
++    if root == "" || f.header.cpusubtype != 3 || f.header.flags != 0x200085 || f.header.ncmds != 16
++        || f.segments.len() != 5 || f.sections.len() != 6 || f.dylibs.len() != 2
++        || binfmt.dylib_name(f,f.dylibs[0]) != blood.dev.MAC_SYSTEM_LIB
++        || binfmt.dylib_name(f,f.dylibs[1]) != "@rpath/libblood_rt_dev.dylib" {
++        fail blood.dev.Fallback { reason: "not an Intel publisher Program image" }
++    }
++    let a0 = f.segments[0]; let a1 = f.segments[1]; let a2 = f.segments[2]; let a3 = f.segments[3]; let a4 = f.segments[4]
++    let got = a2.fileoff; let data = a3.fileoff; let link = a4.fileoff
++    let main = f.entryoff ?? fail blood.dev.Fallback { reason: "no Intel JIT entry" }
++    if a0.name() != "__PAGEZERO" || a0.vmaddr != 0 || a0.vmsize != JIT_PREFERRED || a0.fileoff != 0 || a0.filesize != 0
++        || a0.initprot != 0 || a0.maxprot != 0 || a0.nsects != 0 || a0.flags != 0
++        || !(0 < main && main < got && got < data && data < link && link < b.len())
++        || (main & 15) != 0 || (got | data | link) % JIT_PAGE != 0
++        || !jit_segment(a1,"__TEXT",0,got,5,3,0) || !jit_segment(a2,"__DATA_CONST",got,data-got,3,2,16)
++        || !jit_segment(a3,"__DATA",data,link-data,3,1,0) || !jit_segment(a4,"__LINKEDIT",link,b.len()-link,1,0,0) {
++        fail blood.dev.Fallback { reason: "invalid Intel JIT VM ranges" }
++    }
++    let stubs=f.sections[0].offset.to_u64(); let ro=f.sections[1].offset.to_u64()
++    let ngot=f.sections[3].size; let nrefs=f.sections[4].size
++    if !(stubs < ro && ro <= main) || stubs < 32 + f.header.sizeofcmds.to_u64() || (ngot | nrefs) % 8 != 0
++        || ngot == 0 || nrefs == 0 || ngot > data-got || nrefs > data-got-ngot || jit_align(ngot+nrefs,JIT_PAGE) != data-got {
++        fail blood.dev.Fallback { reason: "invalid Intel JIT binding-cell range" }
++    }
++    let count=ngot / 8; let refs=nrefs / 8
++    if count > 65536 || refs > 2_000_000 || 6 * count > ro-stubs || 128 + 16 * refs > got-main || 16 + nrefs > link-data
++        || !jit_section(f.sections[0],"__TEXT","__stubs",stubs,6*count,0x80000408)
++        || !jit_section(f.sections[1],"__TEXT","__rodata",ro,main-ro,0)
++        || !jit_section(f.sections[2],"__TEXT","__text",main,got-main,0x80000400)
++        || !jit_section(f.sections[3],"__DATA_CONST","__got",got,ngot,6)
++        || !jit_section(f.sections[4],"__DATA_CONST","__blood_refs",got+ngot,nrefs,0)
++        || !jit_section(f.sections[5],"__DATA","__blood_tbl",data,link-data,0) {
++        fail blood.dev.Fallback { reason: "invalid Intel JIT publisher sections" }
++    }
++    let fix = f.chained_fixups ?? fail blood.dev.Fallback { reason: "no Intel JIT fixups" }
++    let n=fix.datasize.to_u64()
++    if fix.dataoff.to_u64() != link || n > b.len()-link || n < 80 { fail blood.dev.Fallback { reason: "invalid Intel JIT fixup extent" } }
++    let x = b[link..link+n]; let pages = (data-got)/JIT_PAGE
++    let binds = jit_align(78+2*pages,8); let pool=jit_align(binds+4*count,8)
++    if pages > 65535 || pool >= n || binfmt.u32_le(x,0) != .Some(0u32) || binfmt.u32_le(x,4) != .Some(32u32)
++        || binfmt.u32_le(x,8) != .Some(binds.to_u32()) || binfmt.u32_le(x,12) != .Some(pool.to_u32())
++        || binfmt.u32_le(x,16) != .Some(count.to_u32()) || binfmt.u32_le(x,20) != .Some(1u32)
++        || binfmt.u32_le(x,24) != .Some(0u32) || binfmt.u32_le(x,28) != .Some(0u32)
++        || binfmt.u32_le(x,32) != .Some(5u32) || binfmt.u64_le(x,36) != .Some(0u64) || binfmt.u32_le(x,44) != .Some(24u32)
++        || binfmt.u64_le(x,48) != .Some(0u64) || binfmt.u32_le(x,56) != .Some((22+2*pages).to_u32())
++        || binfmt.u16_le(x,60) != .Some(4096u16) || binfmt.u16_le(x,62) != .Some(6u16)
++        || binfmt.u64_le(x,64) != .Some(got) || binfmt.u32_le(x,72) != .Some(0u32)
++        || binfmt.u16_le(x,76) != .Some(pages.to_u16()) || x[pool]!=0u8 {
++        fail blood.dev.Fallback { reason: "invalid Intel JIT fixup header" }
++    }
++    for p in 0..pages { if binfmt.u16_le(x,78+2*p) != .Some(0u16) { fail blood.dev.Fallback { reason: "invalid Intel JIT chain page" } } }
++    let imports: Vec<IntelJitImport> = []; let off: u64 = 1
++    let seen_run=false; let old_ord: u32=0; let old_name: str=""
++    for i in 0..count+refs {
++        let cell=got+8*i
++        let next: u64 = if i+1 == count+refs || (cell+8)%JIT_PAGE == 0 { 0 } else { 2 }
++        let want = if i<count { 0x8000_0000_0000_0000u64 | (next<<51) | i } else { (next<<51) | (main+128+16*(i-count)) }
++        if binfmt.u64_le(b,cell) != .Some(want) { fail blood.dev.Fallback { reason: "invalid Intel JIT bind or rebase" } }
++        if i>=count { continue }
++        let row = binfmt.u32_le(x,binds+4*i) ?? fail blood.dev.Fallback { reason: "invalid Intel JIT import record" }
++        let ord = row & 511u32
++        if !(ord == 1 || ord == 2) || (row >> 9).to_u64() != off || off >= n-pool || x[pool+off] != 95u8 {
++            fail blood.dev.Fallback { reason: "invalid Intel JIT import record" }
++        }
++        let start = pool+off+1; let end = std.bytes.find_byte(x,start,n,0u8)
++        if end == n || end == start || end-start > 1024 { fail blood.dev.Fallback { reason: "invalid Intel JIT import name" } }
++        let name = std.bytes.to_str(x[start..end]) ?? fail blood.dev.Fallback { reason: "invalid Intel JIT import name" }
++        if ord < old_ord || (ord == old_ord && !(std.Ord.cmp(old_name,name) is .Less)) {
++            fail blood.dev.Fallback { reason: "unordered Intel JIT imports" }
++        }
++        old_ord=ord; old_name=name.clone(); seen_run = seen_run || (ord==2 && name=="blood_dev_run")
++        imports.push(IntelJitImport { name: name.clone(), runtime: ord==2 }); off += name.len + 2
++    }
++    if !seen_run || jit_align(pool+off,8)!=n { fail blood.dev.Fallback { reason: "missing Intel JIT Program entry or import extent" } }
++    IntelJitLayout { root, main, got, data, link, size: b.len(), refs, imports }
++}
+diff --git a/compiler/dev_arm64/intel_jit_map.blood b/compiler/dev_arm64/intel_jit_map.blood
+new file mode 100644
+index 0000000..e614168
+--- /dev/null
++++ b/compiler/dev_arm64/intel_jit_map.blood
+@@ -0,0 +1,100 @@
++/// Materialize exactly one compiler-owned signed Intel image. Code remains
++/// file-backed, byte-for-byte unchanged. Only its separate private data pages
++/// are writable. Neither unsigned executable allocation nor RWX is used.
++namespace blood.dev_arm64;
++
++@target(os:"linux",os:"macos")
++priv extern service IntelVm {
++    fn map(address:u64, length:u64, prot:i32, flags:i32, fd:i32, offset:i64) -> u64 = "mmap";
++    fn protect(address:u64, length:u64, prot:i32) -> i32 = "mprotect";
++}
++
++struct IntelMappedProgram {
++    base: u64
++    size: u64
++    main: u64
++    got: u64
++    data: u64
++    link: u64
++    owner: u32
++    digest: str
++    root: str
++}
++
++priv fn jit_protect(addr:u64,n:u64,prot:i32) -> bool {
++    if std.os.target_os()>1u8 || addr==0 || n==0 || (addr|n)%JIT_PAGE!=0 || !(prot==1 || prot==3 || prot==5) { return false }
++    provide { IntelVm } { IntelVm.protect(addr,n,prot)==0 }
++}
++fn intel_unmap_program(p: IntelMappedProgram) {
++    if p.owner == std.os.current_pid() { let _ = blood.dev.posix_unmap(p.base,p.size) }
++}
++
++/// The caller passes binding values resolved only from the pre-opened system
++/// and authenticated compiler Program libraries. No process-global lookup.
++fn map_intel_signed_image(bytes:[u8], digest:str, layout:IntelJitLayout, bindings:Vec<u64>)
++    -> IntelMappedProgram needs { std.os.Libc,std.sys.Fs } fails { blood.dev.Fallback } {
++    if std.os.target_os()>1u8 || std.os.host_arch_raw()!=.Some(.X86_64) || !blood.dev.single_threaded()
++        || digest.len!=64 || layout.size!=bytes.len() || bindings.len()!=layout.imports.len() { fail blood.dev.Fallback { reason:"invalid Intel mapping input" } }
++    for a in bindings { if a==0 { fail blood.dev.Fallback { reason:"unresolved Intel JIT binding" } } }
++    let dir=std.os.temp_dir("/tmp","blood-intel-jit") ?? fail blood.dev.Fallback { reason:"create private Intel image directory" }
++    defer { let _=try std.sys.Fs.remove_tree(dir) }
++    let dfd=blood.dev.open_private_dir(dir)?
++    defer std.os.DirFd.close_quiet(move dfd)
++    let path="$dir/image"
++    let fd=std.sys.Fs.open(path,.CreateNew) ?? fail blood.dev.Fallback { reason:"create frozen Intel image" }
++    let ok=(try std.sys.Fs.write_all(fd,bytes)).is_ok() && (try std.os.fchmod(fd.borrow().raw_fd(),0o500u32)).is_ok()
++    let closed=(try std.sys.Fs.close(move fd)).is_ok()
++    if !ok || !closed { fail blood.dev.Fallback { reason:"freeze Intel image" } }
++    let ro=blood.dev.open_regular_at(dfd,"image",true)?
++    defer std.os.close_quiet(move ro)
++    let st=ro.fstat() ?? fail blood.dev.Fallback { reason:"stat frozen Intel image" }
++    if (std.sys.stat_mode(st).to_u32() & 0o7777u32)!=0o500u32 || std.sys.stat_size(st)!=layout.size.to_i64() {
++        fail blood.dev.Fallback { reason:"frozen Intel image identity" }
++    }
++    let h=blood.dev.hash_fd_bounded(ro,"Intel JIT image",.None,blood.dev.INTEL_SNAPSHOT_LIMIT)?
++    if h.hex()!=digest { fail blood.dev.Fallback { reason:"frozen Intel image digest" } }
++    let raw=ro.borrow().raw_fd()
++    // MAP_PRIVATE on this verified O_RDONLY fd. Map every page initially R--.
++    let base=provide { IntelVm } { IntelVm.map(0,layout.size,1,2,raw,0) }
++    if base==0 || base==std.u64.MAX { fail blood.dev.Fallback { reason:"OS refused signed Intel file mapping" } }
++    errdefer { let _=blood.dev.posix_unmap(base,layout.size) }
++    if base%JIT_PAGE!=0 || layout.size>std.u64.MAX-base { fail blood.dev.Fallback { reason:"invalid signed Intel mapping address" } }
++    // Remove the write name while our verified fd is still pinned. Installed
++    // old generations cannot alias a later producer path or change underneath us.
++    std.sys.Fs.remove(path) ?? fail blood.dev.Fallback { reason:"unlink private Intel mapping" }
++    // Each range has a different purpose. Never ask for x+w, even transiently.
++    if !jit_protect(base+layout.got,layout.data-layout.got,3) || !jit_protect(base+layout.data,layout.link-layout.data,3) {
++        fail blood.dev.Fallback { reason:"OS refused private Intel data mappings" }
++    }
++    let n=bindings.len()
++    for i in 0..n { std.rt.cell_store_at<u64>(base+layout.got+8*i,bindings[i]) }
++    for i in 0..layout.refs { std.rt.cell_store_at<u64>(base+layout.got+8*(n+i),base+layout.main+128+16*i) }
++    if !jit_protect(base+layout.got,layout.data-layout.got,1) { fail blood.dev.Fallback { reason:"OS refused final read-only Intel bindings" } }
++    // Let the OS enforce its own executable file policy. In a restricted or
++    // no-exec environment this fails; no anonymous copy/alternate mapping.
++    if !jit_protect(base,layout.got,5) { fail blood.dev.Fallback { reason:"OS refused executable signed Intel text" } }
++    IntelMappedProgram { base, size:layout.size, main:layout.main, got:layout.got, data:layout.data, link:layout.link,
++        owner:std.os.current_pid(), digest:digest.clone(), root:layout.root.clone() }
++}
++
++/// Expected names come from the typed compiler's receipt, never the selected
++/// case command. Require an exact match with the signed import table and with
++/// the pre-provisioned Program surface; never search arbitrary libraries.
++fn bind_intel_jit(layout:IntelJitLayout, expected:Vec<IntelJitImport>, exports:Vec<str>, system:u64, runtime:u64)
++    -> Vec<u64> fails { blood.dev.Fallback } {
++    if layout.imports.len()!=expected.len() || system==0 || runtime==0 { fail blood.dev.Fallback { reason:"Intel JIT import receipt mismatch" } }
++    let ptrs:Vec<u64>=[]
++    for i in 0..expected.len() {
++        let name=layout.imports[i].name; let rt=layout.imports[i].runtime
++        if name!=expected[i].name || rt!=expected[i].runtime { fail blood.dev.Fallback { reason:"Intel JIT import receipt mismatch" } }
++        if rt {
++            let found=false
++            for ex in exports { if ex==name { found=true; break } }
++            if !found { fail blood.dev.Fallback { reason:"Intel JIT import missing from provider receipt" } }
++        }
++        let addr=blood.dev.posix_dlsym(if rt { runtime } else { system },name)
++        if addr==0 { fail blood.dev.Fallback { reason:"unresolved Intel JIT import $name" } }
++        ptrs.push(addr)
++    }
++    ptrs
++}
+diff --git a/compiler/dev_arm64/intel_jit_worker.blood b/compiler/dev_arm64/intel_jit_worker.blood
+new file mode 100644
+index 0000000..d6ce20b
+--- /dev/null
++++ b/compiler/dev_arm64/intel_jit_worker.blood
+@@ -0,0 +1,116 @@
++/// Intel-specific wire receipt and worker lifetime. It deliberately cannot
++/// be decoded by the arm64 worker or consume a Linux ELF or signed dylib.
++namespace blood.dev_arm64;
++
++pub const INTEL_JIT_WORKER_FLAG: str="--internal-darwin-intel-test-worker"
++priv const INTEL_JIT_SCHEMA: str="blood.dev.intel.signed-worker.v1"
++
++@derive(bind.Pack)
++pub struct IntelJitReceipt {
++    priv schema: str
++    priv path: str
++    priv root: str
++    priv inode: u64
++    priv size: u64
++    priv digest: str
++    priv imports: Vec<IntelJitImport>
++}
++@derive(bind.Pack)
++struct IntelWorkerBatch { schema:str, image:IntelJitReceipt, cases:Vec<blood.dev.WorkerCase>, width:u64, isolated:bool }
++
++/// Make a request from an already-frozen typed producer receipt, not a test
++/// spec's filename. Check the original inode on both sides of the digest read.
++pub fn intel_jit_image(image:IntelMachImage) -> IntelJitReceipt needs {std.sys.Fs} fails {blood.dev.BackendFault} {
++    if !image.receipt_ready() || image.size()>blood.dev.INTEL_SNAPSHOT_LIMIT { fail invalid("invalid Intel JIT producer receipt") }
++    let file=std.sys.Fs.resolve(image.path()) ?? fail io_fault("resolve Intel JIT snapshot")
++    let a=std.sys.Fs.stat(file) ?? fail io_fault("stat Intel JIT snapshot")
++    if !(a.kind is .File) || a.inode!=image.inode() || a.len!=image.size() { fail invalid("stale Intel JIT producer inode") }
++    let digest=runtime_digest(file)?
++    let b=std.sys.Fs.stat(file) ?? fail io_fault("restat Intel JIT snapshot")
++    if !(b.kind is .File) || b.inode!=a.inode || b.len!=a.len { fail invalid("changed Intel JIT producer inode") }
++    let imports:Vec<IntelJitImport>=[]
++    for it in image.inner.imports.names { imports.push(IntelJitImport{name:it.name.clone(),runtime:it.provider is .Runtime}) }
++    IntelJitReceipt { schema:INTEL_JIT_SCHEMA, path:file, root:image.provider_dir(), inode:b.inode, size:b.len, digest, imports }
++}
++
++priv struct IntelWorkerProvider {
++    pin: PinnedProviderDylib
++    system: u64
++    runtime: u64
++    receipt: ProviderReceipt
++}
++@derive(Copy)
++@repr(C)
++priv struct IntelDlOwner { path:u64=0, base:u64=0, sym:u64=0, addr:u64=0 }
++@target(os:"macos")
++priv extern service IntelOwnerSys {
++    fn owner(a:u64,mut result:IntelDlOwner)->i32="dladdr";
++}
++priv fn intel_provider_only(pinned: PinnedProviderDylib, h:u64) -> bool needs {std.sys.Fs} {
++    if std.os.target_os()!=1u8 { return false }
++    let p=blood.dev.posix_dlsym(h,"blood_dev_run");let owner=IntelDlOwner{}
++    let ok=provide { IntelOwnerSys } { IntelOwnerSys.owner(p,mut owner)!=0 }
++    if !ok || p==0 || owner.path==0 || owner.addr!=p || owner.base==0 {return false}
++    let s=std.rt.ffi_cstr_to_str(owner.path) ?? return false
++    let found=std.sys.Fs.resolve(s) ?? return false
++    found=="${pinned.canonical_root}/$DEV_DYLIB"
++}
++priv fn open_intel_worker_provider(root:str) -> IntelWorkerProvider needs {std.sys.Fs,std.os.Libc} fails {blood.dev.BackendFault} {
++    if !blood.dev.intel_selected_host() || !blood.dev.single_threaded() {fail invalid("Intel JIT requires a single-threaded native Darwin worker")}
++    let pin=pin_provider_dir_for_dlopen(root)?
++    errdefer close_pinned_provider(move pin)
++    if pin.canonical_root!=root { fail invalid("Intel JIT requires canonical provider root") }
++    let saved:ProviderReceipt=read_packet_at(pin.dir,"receipt")?
++    let bytes=read_regular_at_bounded(pin.dir,DEV_DYLIB,blood.dev.INTEL_SNAPSHOT_LIMIT)?
++    if saved.digest!=std.enc.hex_32(std.hash.blake3(bytes.view_of())) || !provider_still_pinned(pin) { fail invalid("Intel JIT provider receipt changed") }
++    verify_provider(bytes.view_of(),saved.exports,.X86_64MacOs)?
++    let sys=blood.dev.posix_dlopen(blood.dev.MAC_SYSTEM_LIB,blood.dev.MAC_RTLD_NOW_LOCAL)
++    if sys==0 {fail io_fault("cannot open Intel JIT system library")}
++    errdefer { let _=blood.dev.posix_dlclose(sys) }
++    let rt=blood.dev.posix_dlopen("$root/$DEV_DYLIB",blood.dev.MAC_RTLD_NOW_LOCAL | 0x100i32)
++    if rt==0 {fail io_fault("dyld refused pinned Intel Program provider")}
++    errdefer { let _=blood.dev.posix_dlclose(rt) }
++    if !intel_provider_only(pin,rt) || !provider_still_pinned(pin) || !blood.dev.single_threaded() { fail invalid("Intel JIT provider owner changed") }
++    IntelWorkerProvider{pin:move pin,system:sys,runtime:rt,receipt:saved}
++}
++priv fn close_intel_worker_provider(move p:IntelWorkerProvider) needs {std.os.Libc} {
++    let IntelWorkerProvider{pin,system,runtime,..}=move p
++    let _=blood.dev.posix_dlclose(runtime);let _=blood.dev.posix_dlclose(system);close_pinned_provider(move pin)
++}
++priv struct IntelJitGeneration { active:Option<IntelMappedProgram> = .None }
++priv fn intel_prepare_window(mut active:IntelJitGeneration, p:IntelWorkerProvider, b:IntelWorkerBatch)
++    -> (u64,Vec<std.sys.Command>,u64) needs {std.os.Libc,std.sys.Fs} fails {blood.dev.BackendFault} {
++    let image=b.image
++    if !blood.dev.intel_selected_host() || !blood.dev.single_threaded() || b.schema!=INTEL_JIT_SCHEMA || image.schema!=INTEL_JIT_SCHEMA
++        || !b.isolated || b.width==0 || b.width>64 || b.cases.len()==0 || b.cases.len()>256
++        || image.root!=p.pin.canonical_root || image.digest.len!=64 || !image.path.starts_with("/") || image.path.contains("\0")
++        || image.size==0 || image.size>blood.dev.INTEL_SNAPSHOT_LIMIT || !provider_still_pinned(p.pin) { fail invalid("ineligible Intel JIT request or stale provider") }
++    let commands:Vec<std.sys.Command>=[]
++    for c in b.cases {
++        if !c.cwd.starts_with("/") {fail invalid("relative Intel JIT case directory")}
++        for e in c.env { if e.starts_with("DYLD_") || e.starts_with("LD_PRELOAD=") || e.starts_with("LD_LIBRARY_PATH=") { fail invalid("Intel JIT case overrides loader") } }
++        commands.push(blood.dev.command(image.path,c))
++    }
++    let st=std.sys.Fs.stat(image.path) ?? fail io_fault("stat Intel JIT source")
++    if !(st.kind is .File) || st.inode!=image.inode || st.len!=image.size {fail invalid("Intel JIT source inode changed")}
++    let bytes=std.sys.Fs.read_regular_bounded_nofollow(image.path,image.size) ?? fail io_fault("read Intel JIT source")
++    if bytes.len()!=image.size { fail invalid("Intel JIT source size changed") }
++    // Strictly distinguish deterministic validation/policy failures from
++    // transient channel I/O. No committed request can ever be rerun.
++    let layout=match (try intel_jit_layout(bytes.view_of(),image.digest)) { .Ok(v)=>v, .Err(e)=>fail invalid(e.reason) }
++    if layout.root!=image.root {fail invalid("Intel JIT provider mismatch")}
++    let pointers=match (try bind_intel_jit(layout,image.imports,p.receipt.exports,p.system,p.runtime)) { .Ok(v)=>v, .Err(e)=>fail invalid(e.reason) }
++    if active.active is .Some(old) {
++        if old.owner==std.os.current_pid() && old.digest==image.digest && old.root==image.root {
++            return (old.base+old.main,commands,b.width)
++        }
++    }
++    let new=match (try map_intel_signed_image(bytes.view_of(),image.digest,layout,pointers)) { .Ok(v)=>v,.Err(e)=>fail invalid(e.reason) }
++    if !provider_still_pinned(p.pin) { intel_unmap_program(new); fail invalid("Intel JIT provider changed at install") }
++    // Commit the complete successor only after every binding and protection passed.
++    // The listener is synchronous: no test children are pending during replacement.
++    if active.active is .Some(old) { intel_unmap_program(old) }
++    let entry=new.base+new.main
++    active.active=.Some(new)
++    (entry,commands,b.width)
++}
+diff --git a/compiler/drive/cli.blood b/compiler/drive/cli.blood
+index 0cac24b..2a85cbf 100644
+--- a/compiler/drive/cli.blood
++++ b/compiler/drive/cli.blood
+@@ -900,6 +900,9 @@ pub fn main() -> u8 {
+         if fast_args[0] == blood.dev_x64.WORKER_FLAG { return blood.dev_x64.worker_main(fast_args) }
+         if fast_args[0] == blood.dev_x64.RUN_FLAG { return blood.dev_x64.run_main(fast_args) }
+     }
++    if fast_args.len()>0 && fast_args[0]==blood.dev_arm64.INTEL_JIT_WORKER_FLAG {
++        return blood.dev_arm64.intel_worker_main(fast_args)
++    }
+     if fast_args.len() > 0 && fast_args[0] == blood.dev_arm64.WORKER_FLAG {
+         return blood.dev_arm64.worker_main(fast_args)
+     }

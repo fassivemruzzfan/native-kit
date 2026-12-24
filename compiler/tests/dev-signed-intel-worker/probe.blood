@@ -1,0 +1,50 @@
+/// Regression harness ONLY. This Linux ELF provider is for the fixed, known
+/// generated fixture programs; never part of the production compiler worker.
+namespace blood.dev_arm64;
+pub fn check_worker_layout(b: [u8], digest: str) -> str {
+    match (try intel_jit_layout(b,digest)) { .Ok(_) => "", .Err(e) => e.reason }
+}
+priv fn fixture_map(path:str, sys:u64,rt:u64) -> IntelMappedProgram needs { std.sys.Fs,std.os.Libc } fails {blood.dev.Fallback} {
+    let b=std.sys.Fs.read_regular_bounded_nofollow(path,blood.dev.INTEL_SNAPSHOT_LIMIT) ?? fail blood.dev.Fallback {reason:"read signed fixture"}
+    let dig=std.enc.hex_32(std.hash.blake3(b.view_of()))
+    let lay=intel_jit_layout(b.view_of(),dig)?
+    let names:Vec<IntelJitImport>=[]
+    for n in ["abs","memcmp","memcpy","memmove","memset"] { names.push(IntelJitImport{name:n.clone(),runtime:false}) }
+    names.push(IntelJitImport{name:"blood_dev_run",runtime:true})
+    let p=bind_intel_jit(lay,names,["blood_dev_run"],sys,rt)?
+    map_intel_signed_image(b.view_of(),dig,lay,p)?
+}
+priv fn fixture_run(map:IntelMappedProgram,mode:str,fd:i32) -> bool needs { std.sys.Fs,std.os.Libc } {
+    let c=std.sys.command("blood-selected")
+    c.cwd="/"; c.env=.Some(["INTEL_CASE=one"]); c.args=[mode.clone()]; c.timeout_ns=3_000_000_000u64
+    let failcase=c.clone(); failcase.args=["fail"]
+    let signalcase=c.clone(); signalcase.args=["signal"]
+    let timeoutcase=c.clone(); timeoutcase.args=["timeout"]; timeoutcase.timeout_ns=100_000_000u64
+    let cmds:Vec<std.sys.Command>=[c.clone(),c.clone(),failcase,signalcase,timeoutcase]
+    let win=match (try blood.dev.run_prepared_cases_capped(map.base+map.main,cmds,3,.None,fd,fd,std.sys.MAX_CAPTURE_BYTES)) {
+       .Ok(w)=>w,.Err(_) => return false,
+    }
+    if win.pid!=std.os.current_pid() || win.results.len()!=5 { return false }
+    let want:u8=if mode=="warm" {42u8} else {41u8}
+    for i in 0..2u64 {
+        let v=win.results[i]
+        if v.status!=0 || v.stdout!=[want,0u8,255u8] || v.stderr.len()!=0 || v.timed_out { return false }
+    }
+    win.results[2].status==1 && std.bytes.eq(win.results[2].stderr.view_of(),b"case failed")
+        && win.results[3].status == -15 && !win.results[3].timed_out && win.results[4].timed_out
+}
+pub fn signed_fixture_case(cold:str,warm:str,prov:str,fd:i32) -> str needs {std.sys.Fs,std.os.Libc} {
+    if fd<3 || blood.dev.same_uid_peer(fd).is_none() || !blood.dev.single_threaded() {return "no verified worker peer"}
+    let sys=blood.dev.posix_dlopen(if std.os.macos() {blood.dev.MAC_SYSTEM_LIB} else {"libc.so.6"},2)
+    if sys==0{return "missing system handle"}; defer {let _=blood.dev.posix_dlclose(sys)}
+    let rt=blood.dev.posix_dlopen(prov,2)
+    if rt==0{return "missing fixture handle"};defer{let _=blood.dev.posix_dlclose(rt)}
+    let a=match (try fixture_map(cold,sys,rt)){.Ok(v)=>v,.Err(e)=>return e.reason}
+    defer intel_unmap_program(a)
+    if !fixture_run(a,"cold",fd){return "failed cold window"}
+    let b=match (try fixture_map(warm,sys,rt)){.Ok(v)=>v,.Err(e)=>return e.reason}
+    defer intel_unmap_program(b)
+    if a.base==b.base || a.digest==b.digest || !fixture_run(b,"warm",fd){return "failed warm window"}
+    if !fixture_run(a,"cold",fd){return "frozen cold generation changed"}
+    ""
+}
