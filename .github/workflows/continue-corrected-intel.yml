@@ -1,0 +1,128 @@
+name: Continue corrected Intel compiler on Tahoe
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/continue-corrected-intel.yml']
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: exact-37ecb998-native-intel-continuation
+  cancel-in-progress: false
+
+jobs:
+  eligibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+    steps:
+      - name: Require immutable source, exact archive and an unallocated Intel 15 job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json, os, urllib.request
+          repo = "fassivemruzzfan/native-kit"
+          sha = "37ecb998ff461ac8e667e55de727585499d0caa1"
+          digest = "sha256:7bb1feea401005748c3a92b2a472a1a245d77fc516de37eafcc7923c7035af8c"
+          run, job, artifact, repo_id = 51616103641, 159560758989, 17782233551, 1510255649
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit("Refused continuation: " + reason)
+          require(os.environ["GITHUB_REPOSITORY"] == repo, "different repository")
+          def get(path):
+              req = urllib.request.Request("https://api.github.com/repos/" + repo + "/" + path,
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=30) as res:
+                  return json.load(res)
+          original = get(f"actions/runs/{run}")
+          require(original["id"] == run and original["head_sha"] == sha and original["event"] == "push"
+                  and original["head_branch"] == "main" and original["head_repository"]["id"] == repo_id
+                  and original["status"] == "completed", "original run not completed at pinned main commit")
+          tasks = get(f"actions/runs/{run}/jobs?filter=latest&per_page=100")["jobs"]
+          require(any(t["name"] == "bootstrap-linux" and t["conclusion"] == "success" for t in tasks),
+                  "original Linux export is not green")
+          require(any(t["id"] == job and t["name"] == "native-intel" and t["run_id"] == run
+                      and t["status"] == "completed" and t["conclusion"] == "cancelled"
+                      and not t.get("runner_name") and not t.get("steps") for t in tasks),
+                  "original Intel job has a runner, was retried, or did not finish unallocated")
+          anns = get(f"check-runs/{job}/annotations?per_page=100")
+          require(any(a["annotation_level"] == "failure" and "not acquired by Runner of type hosted" in a["message"]
+                      for a in anns), "GitHub did not attest runner-acquisition failure")
+          ar = get(f"actions/artifacts/{artifact}")
+          require(ar["id"] == artifact and ar["name"] == "blood-intel-bootstrap" and not ar["expired"]
+                  and ar["digest"] == digest and ar["size_in_bytes"] == 164690054
+                  and ar["workflow_run"]["id"] == run and ar["workflow_run"]["head_sha"] == sha
+                  and ar["workflow_run"]["head_repository_id"] == repo_id, "artifact identity/size/digest mismatch")
+          print(f"Eligibility verified: run {run}, Intel job {job}, source {sha}, artifact {artifact} {digest}.")
+
+  native-compiler:
+    needs: eligibility
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    permissions:
+      actions: read
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      BLOOD_CPU: generic
+      BLOOD_THREADS: '1'
+      BLOOD_JOBS: '1'
+      COPYFILE_DISABLE: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: '37ecb998ff461ac8e667e55de727585499d0caa1'
+          persist-credentials: false
+      - name: Verify Intel host and download the exact original archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 37ecb998ff461ac8e667e55de727585499d0caa1
+          test "$(uname -sm)" = "Darwin x86_64"
+          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
+          sw_vers; xcodebuild -version; xcrun clang --version
+          umask 077
+          file="$RUNNER_TEMP/corrected.zip"
+          curl --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --connect-timeout 15 --max-time 300 --max-filesize 164690054 \
+            -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' \
+            'https://api.github.com/repos/fassivemruzzfan/native-kit/actions/artifacts/17782233551/zip' -o "$file"
+          test "$(stat -f%z "$file")" = 164690054
+          (cd "$RUNNER_TEMP" && printf '%s  corrected.zip\n' \
+            7bb1feea401005748c3a92b2a472a1a245d77fc516de37eafcc7923c7035af8c | shasum -a 256 -c -)
+      - name: Extract only the pinned payload and its checksum
+        shell: python
+        run: |
+          import os, pathlib, shutil, stat, zipfile
+          work = pathlib.Path(os.environ["RUNNER_TEMP"])
+          dest = work / "original-transfer"
+          dest.mkdir()
+          limits = {"SHA256SUMS.txt": 4096, "blood-x86_64-ir.tar.gz": 164690054}
+          with zipfile.ZipFile(work/"corrected.zip") as z:
+              items = [i for i in z.infolist() if not i.is_dir()]
+              if len(items) != len(limits) or {i.filename for i in items} != set(limits):
+                  raise SystemExit("Unexpected files or duplicate entries in original archive")
+              for i in items:
+                  if not 0 < i.file_size <= limits[i.filename] or stat.S_IFMT(i.external_attr >> 16) not in (0, stat.S_IFREG):
+                      raise SystemExit("Unexpected archive member type/size")
+                  with z.open(i) as source, (dest/i.filename).open("xb") as out:
+                      shutil.copyfileobj(source, out)
+      - name: Assemble corrected 279 shards for Intel Darwin (no second Linux export)
+        run: |
+          set -euo pipefail
+          bash compiler/bootstrap.sh link-ir "$RUNNER_TEMP/original-transfer/blood-x86_64-ir.tar.gz" "$RUNNER_TEMP/linked"
+      - name: Run the historical commit's native self-host and clean-room compiler gates
+        run: |
+          set -euo pipefail
+          bash compiler/bootstrap.sh native "$RUNNER_TEMP/linked/transfer/blood-x86_64.tar.gz" "$RUNNER_TEMP/compiler"
+          echo "BLOOD=$RUNNER_TEMP/compiler/install/blood" >> "$GITHUB_ENV"
+          echo "BLOOD_STD_STORE=$RUNNER_TEMP/compiler/install/std-store" >> "$GITHUB_ENV"
+      - name: Run native C ABI, filesystem and synchronization probes
+        run: bash compiler/test-native-abi.sh
+      - name: Record narrow scope
+        run: |
+          printf '%s\n' 'Compiler-only Intel Tahoe continuation for 37ecb998; not newer HEAD, not Sonoma execution, not SDK release.' >> "$GITHUB_STEP_SUMMARY"
