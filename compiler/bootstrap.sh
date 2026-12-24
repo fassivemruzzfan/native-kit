@@ -233,7 +233,10 @@ case "$1" in
             "std/sync/atomic_tests.blood|park_u32, wake_one_u32, and wake_all_u32 stress across threads"; do
             file=${spec%%|*}
             filter=${spec#*|}
-            (cd "$boot" && "$blood" --db "$work/port-regression-db" --json test "$file" -k "$filter") | tee "$work/port-regression.json"
+            threads=$BLOOD_THREADS
+            # This stress test uses the runtime pool to park and wake simultaneous waiters.
+            if [[ $file == std/sync/atomic_tests.blood ]]; then threads=4; fi
+            (cd "$boot" && BLOOD_THREADS="$threads" "$blood" --db "$work/port-regression-db" --json test "$file" -k "$filter") | tee "$work/port-regression.json"
             jq -e '.ok == true and .executed == 1 and .failed == 0 and .refused == 0 and .skipped == 0' "$work/port-regression.json" >/dev/null
         done
         bash "$here/test-k2-intel-program.sh" "$blood" "$boot" "$work/install/std-store"
