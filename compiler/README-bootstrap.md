@@ -14,7 +14,11 @@ cross-build an x86_64 Mach-O. The ARM label only has 7 GiB; the optional route m
 Both routes run the resulting seed on a real Intel macOS runner to rebuild the compiler, seal a matching
 standard-library store, build the companion `blood-dev`, and run a clean-room compiler app plus all
 upstream native-kit `make verify` gates. Download the tested compiler and SDK from the workflow's artifacts
-only once all required jobs are green.
+only once all required jobs are green. The artifact contains the SDK ZIP, compiler tarball
+`blood-X.Y.Z-macos-x86_64.tar.gz` (the name expected by upstream toolchain installation)
+and `SHA256SUMS.txt` together at the top level. Verify the checksums before extracting.
+These are fork build artifacts, not an officially published upstream Intel release; the
+unmodified upstream install/update URL does not supply them.
 
 For a local Apple Silicon system running macOS 15+ with Xcode/CLT, Git and jq:
 
@@ -47,7 +51,10 @@ make verify
 
 All WORK directories must be fresh/empty. For subsequent runs use different directories. For distribution,
 keep the patched compiler binary and its own std-store together. Compiler licenses and third-party
-notices are copied into the package.
+notices, upstream compiler skill and API signatures, README, and migration data are included.
+The Intel workflow re-extracts the actual release archive, checks signatures and the sealed standard
+library outside the checkout, and runs upstream’s real TOML package checks, native and VM tests,
+and warm-cache assertions before uploading it.
 
 **Verification scope.** GitHub retired its macOS 14 hosted runner in November 2026
 ([official notice](https://github.com/actions/runner-images/issues/13518)).

@@ -166,15 +166,19 @@ jobs:
           set -euo pipefail
           mkdir "$RUNNER_TEMP/native-kit-release"
           dist="$RUNNER_TEMP/native-kit-release"
-          tar -C "$RUNNER_TEMP/native-kit-compiler/install" -czf "$dist/blood-intel-macos14.tar.gz" .
-          (cd "$dist" && shasum -a 256 blood-intel-macos14.tar.gz > SHA256SUMS.txt)
+          w="$RUNNER_TEMP/native-kit-compiler"
+          version=$("$w/install/blood" --json --version | jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')
+          archive="blood-${version}-macos-x86_64.tar.gz"
+          # POSIX pax (incl. sub-second timestamps) preserves caches/proofs.
+          tar --format=pax --uid 0 --gid 0 --uname root --gname wheel --numeric-owner --no-xattrs \
+            -C "$w/install" -czf "$dist/$archive" \
+            blood blood-dev std-store share LICENSE README.md UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md UPSTREAM_REV
+          cp dist/BloodNativeKit-macos-x86_64.zip dist/BloodNativeKit-macos-x86_64.zip.sha256 "$dist/"
+          (cd "$dist" && shasum -a 256 "$archive" BloodNativeKit-macos-x86_64.zip > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+          bash compiler/verify-compiler-package.sh "$dist/$archive" "$w/source"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-kit-intel-macos14
-          path: |
-            dist/BloodNativeKit-macos-x86_64.zip
-            dist/BloodNativeKit-macos-x86_64.zip.sha256
-            ${{ runner.temp }}/native-kit-release/blood-intel-macos14.tar.gz
-            ${{ runner.temp }}/native-kit-release/SHA256SUMS.txt
+          path: ${{ runner.temp }}/native-kit-release/
           if-no-files-found: error
           compression-level: 0

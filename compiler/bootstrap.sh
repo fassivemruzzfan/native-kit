@@ -183,6 +183,17 @@ case "$1" in
         bash "$here/verify-macho.sh" "$work/install/blood-dev"
         "$work/install/blood-dev" --version
         cp "$src/LICENSE" "$src/UNICODE-LICENSE.txt" "$src/THIRD-PARTY-NOTICES.md" "$work/install/"
+        # Match the upstream compiler release layout.  The freshly built
+        # blood-dev derives the public API signatures from this source tree.
+        # No previous fork release is needed for the first migration baseline.
+        version=$("$blood" --json --version | jq -er '.version')
+        sh "$src/tools/stage-compiler-share.sh" --stage --root "$src" \
+            --version "$version" --bdev "$work/install/blood-dev" \
+            --share-out "$work/install/share" --readme-out "$work/install/README.md"
+        if [[ -f "$src/releases/v$version.md" ]]; then
+            cp "$src/releases/v$version.md" "$work/install/share/migrations/UPSTREAM-RELEASE.md"
+        fi
+        chmod -R u+rwX,go+rX,go-w "$work/install/std-store"
         printf '%s\n' "$REV" > "$work/install/UPSTREAM_REV"
         # Gate the portable package outside the compiler checkout, not against
         # a stale stage1 executable or a source checkout's std/.

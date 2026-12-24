@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Receipt for the exact compiler archive users download, not the staging directory.
+set -euo pipefail
+export LC_ALL=C COPYFILE_DISABLE=1
+[[ $# == 2 ]] || { echo 'usage: verify-compiler-package.sh ARCHIVE PATCHED-SOURCE' >&2; exit 2; }
+arc="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
+src=$(cd "$2" && pwd -P)
+here=$(cd "$(dirname "$0")" && pwd -P)
+[[ "$(uname -sm)" == 'Darwin x86_64' && "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1 ]] ||
+    { echo 'requires a native Intel macOS host' >&2; exit 1; }
+sh "$src/tools/check-release-tarball.sh" --strict --name blood --target macos-x64 "$arc"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/native-kit-roundtrip.XXXXXXXX")
+trap 'chmod -R u+rwX "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT
+mkdir "$tmp/unpack" "$tmp/home" "$tmp/empty"
+tar -xzf "$arc" -C "$tmp/unpack"
+st="$tmp/unpack"
+for f in LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt UPSTREAM_REV \
+    share/skill/SKILL.md share/skill/.version share/skill/std.sig share/skill/pkg.sig \
+    share/migrations/UPGRADE.md share/migrations/api-diff.txt std-store/sysroot.k2; do
+    [[ -f "$st/$f" && -s "$st/$f" && ! -L "$st/$f" ]] || { printf 'missing package member: %s\n' "$f" >&2; exit 1; }
+done
+[[ "$(cat "$st/UPSTREAM_REV")" == "$(git -C "$src" rev-parse HEAD)" ]]
+codesign --verify --strict "$st/blood"
+codesign --verify --strict "$st/blood-dev"
+bash "$here/verify-macho.sh" "$st/blood" "$st/blood-dev"
+unset BLOOD_STD_STORE B2_STD_STORE
+export HOME="$tmp/home" BLOOD_THREADS=1 BLOOD_JOBS=1
+cd "$tmp/empty"
+[[ "$("$st/blood" --json --version | jq -er '.version')" == "$(cat "$st/share/skill/.version")" ]]
+"$st/blood-dev" --version
+"$st/blood-dev" --help >/dev/null
+sh "$src/tools/check-packaged-std.sh" "$st/blood"
+sh "$src/tools/smoke-real-pkg.sh" "$st/blood" "$src/pkg/toml"
+printf 'PASS: extracted compiler release, std-store, upstream release payload and TOML test suite\n'
