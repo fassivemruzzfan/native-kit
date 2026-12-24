@@ -1,5 +1,10 @@
 BLOOD ?= $(HOME)/.local/bin/blood
-export MACOSX_DEPLOYMENT_TARGET = 14.0
+MACOSX_DEPLOYMENT_TARGET ?= 14.0
+export MACOSX_DEPLOYMENT_TARGET
+ifeq ($(shell uname -m),x86_64)
+BLOOD_CPU ?= generic
+export BLOOD_CPU
+endif
 .PHONY: all check test bench clean
 all:
 	mkdir -p build

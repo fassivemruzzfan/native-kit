@@ -1,6 +1,6 @@
 # M4 Pro receipts
 
-The [machine-readable run](bench/receipts.json) records the per-process counters, raw timings, executable SHA-256 values, versions and generated fixture identity. Run `make bench` in a logged-in Apple Silicon desktop session. The runner uses Python 3.9+, `/usr/bin/footprint`, `ffmpeg`, `ffprobe`, a local Chromium headless shell and Electron. Set `CHROME` and `ELECTRON` to executable paths or use the Playwright and Electron caches under `~/Library/Caches`. The Electron cache fallback extracts a local arm64 zip into `build/bench`. The command regenerates the receipt file.
+The [machine-readable run](bench/receipts.json) records the per-process counters, raw timings, executable SHA-256 values, versions and generated fixture identity. Existing receipts are Apple Silicon only. Run `make bench` in a logged-in desktop session on the native architecture after that architecture passes make verify. The runner uses Python 3.9+, `/usr/bin/footprint`, `ffmpeg`, `ffprobe`, a local Chromium headless shell and Electron. Set `CHROME` and `ELECTRON` to executable paths or use the Playwright and Electron caches under `~/Library/Caches`. The Electron cache fallback extracts a local architecture-matching zip into `build/bench`. The command regenerates the receipt file.
 
 The reference run used macOS 27.2.1 (26B131), SDK 27.2, Python 3.9.6, Blood 0.0.19, Chrome for Testing 159.0.8154.6, Electron 44.4.0 and FFmpeg 9.0.2. Values below are medians. MB denotes decimal megabytes.
 

@@ -1,12 +1,12 @@
 <h1 align="center">Blood Native Kit</h1>
 
 <p align="center">
-  <strong>Zero-distraction background browser automation, embedded WebKit views, and Apple Silicon hardware media from one tiny macOS runtime.</strong>
+  <strong>Background native WebKit, embedded views, and AVFoundation media from one macOS runtime. Intel port in development.</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-2.0.0-18191b?style=flat-square&labelColor=26282d" alt="Version 2.0.0" />
-  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-18191b?style=flat-square&labelColor=26282d" alt="macOS 14+ Apple Silicon" />
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Intel%20port-18191b?style=flat-square&labelColor=26282d" alt="Intel macOS 14+ port target" />
   <img src="https://img.shields.io/badge/tools-24%20native-18191b?style=flat-square&labelColor=26282d" alt="24 Native Tools" />
   <img src="https://img.shields.io/badge/CLI%20%2B%20MCP-444%20KB-18191b?style=flat-square&labelColor=26282d" alt="444 KB CLI and MCP" />
   <img src="https://img.shields.io/badge/SDK-2.2%20MB-18191b?style=flat-square&labelColor=26282d" alt="2.2 MB SDK" />
@@ -24,7 +24,7 @@
 
 ---
 
-Built to replace Chromium (`216 MB`) and FFmpeg (`86 MB`) inside desktop apps and AI agent harnesses. It runs background tabs in Apple's native WebKit without moving your cursor or stealing focus, processes video on Apple Silicon's hardware media engine, and ships as a self-contained `2.2 MB` SDK that requires no Blood compiler on consumer machines.
+Built to replace Chromium (`216 MB`) and FFmpeg (`86 MB`) inside desktop apps and AI agent harnesses. It runs background tabs in Apple's native WebKit without moving your cursor or stealing focus, processes video with VideoToolbox hardware encoding when available, and ships as a self-contained `2.2 MB` SDK that requires no Blood compiler on consumer machines.
 
 ## Architecture
 
@@ -59,7 +59,7 @@ flowchart LR
 | --- | --- |
 | **Background Browser (`preview_*`)** | Windowless or cloaked display-backed tabs (`alpha = 0`, out of Cmd+Tab), real `isTrusted` clicks/keys/scroll/uploads without touching your cursor, parallel multi-tab multiplexing, Shadow DOM and iframe piercing, Set-of-Mark screenshots, downloads, asset blocking, cookie inspection, and persistent UUID profiles with `preview_handoff` for login/2FA. |
 | **Local App Hosting (`kit://app/`)** | Pinned `O_NOFOLLOW` root descriptor, RFC 9110 `206` byte-range video streaming, and bidirectional JS/native IPC for embedding web UIs inside native shells. |
-| **Hardware Media (`media_*`, `film_frames`, `image_thumbnails`)** | Video and image probing, 1 to 24 frame timestamp-labelled contact sheets, hardware H.264/HEVC MP4 transcoding, and orientation-aware batch JPEG thumbnails. |
+| **Hardware Media (`media_*`, `film_frames`, `image_thumbnails`)** | Video and image probing, 1 to 24 frame timestamp-labelled contact sheets, hardware H.264/HEVC MP4 transcoding (software fallback on Intel), and orientation-aware batch JPEG thumbnails. |
 
 ## How the API works
 
@@ -135,17 +135,17 @@ Media: a 12-frame timestamp-labelled contact sheet took **160.3 ms** vs FFmpeg's
 
 ## Build from source
 
-Consumers using `dist/BloodNativeKit` need no Blood install. To build and verify from source on Apple Silicon (macOS 14+, Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.19, Swift 5.9+, Rust 1.85+, Python 3.9+, Node 24, FFmpeg):
+Consumers using `dist/BloodNativeKit` need no Blood install. To build and verify from source, use the original [Blood](https://github.com/anomalyco/blood) compiler on Apple Silicon or the pinned source compiler port on Intel; see [Compiler port status](compiler/README.md). Prerequisites: Command Line Tools, Swift 5.9+, Rust 1.85+, Python 3.9+, Node 24, FFmpeg.
 
 ```sh
 make verify
-(cd dist && shasum -a 256 -c BloodNativeKit-macos-arm64.zip.sha256)
+(cd dist && shasum -a 256 -c BloodNativeKit-macos-$(uname -m).zip.sha256)
 make bench
 ```
 
 ## Honest limits
 
-- macOS 14+ Apple Silicon only, and background WebKit still requires a logged-in GUI session.
+- The Intel deployment goal is macOS 14.0+. This fork is under development: no Intel compatibility claim or benchmark is made until verified. A logged-in GUI session is still required for background WebKit. The original Apple Silicon timings below are not Intel benchmarks.
 - Cookie writes (`preview_set_cookies`) are scoped to `bnk_test_*` test preferences on ephemeral loopback pages; real login sessions stay inside WebKit via persistent UUID profiles and `preview_handoff`.
 - Clicks, double-clicks, key presses, wheel scrolls, and file uploads dispatch native OS responder events (`isTrusted === true`); `hover` (unless `native: true`), `right_click`, `type`, and `select_option` default to DOM events.
 - Background focus/visibility tests sample across actions rather than intercepting every WindowServer frame, so sub-millisecond transient flashes cannot be mathematically ruled out.

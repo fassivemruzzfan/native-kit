@@ -229,7 +229,7 @@ static NSString *Encode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio
         @{AVFormatIDKey:@(kAudioFormatLinearPCM)}
     };
     NSMutableDictionary *compression = [@{AVVideoAverageBitRateKey:bitrate} mutableCopy];
-    if ([args[@"preferSpeed"] ?: @YES boolValue]) {
+    if (hardware && [args[@"preferSpeed"] ?: @YES boolValue]) {
         compression[(__bridge NSString *)kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality] = @YES;
     }
     NSDictionary *encode[] = {
@@ -246,6 +246,7 @@ static NSString *Encode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio
         AVAssetTrack *track = tracks[i];
         AVAssetReaderTrackOutput *source = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:decode[i]];
         source.alwaysCopiesSampleData = NO;
+        if (![writer canApplyOutputSettings:encode[i] forMediaType:track.mediaType]) return @"Unsupported encoder settings";
         AVAssetWriterInput *sink = [AVAssetWriterInput assetWriterInputWithMediaType:track.mediaType outputSettings:encode[i]];
         if (!i) sink.transform = video.preferredTransform;
         if (![reader canAddOutput:source] || ![writer canAddInput:sink]) return @"Unsupported media settings";
@@ -302,6 +303,13 @@ static NSString *Encode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio
     return nil;
 }
 
+// AVFoundation may raise an exception for an unavailable encoder setting. Translate
+// this into a normal attempt failure so Intel can try its software encoder.
+static NSString *TryEncode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio, Object args, NSURL *temporary, BOOL hardware) {
+    @try { return Encode(asset,video,audio,args,temporary,hardware); }
+    @catch (NSException *error) { return error.reason ?: @"Unsupported encoder settings"; }
+}
+
 static Object Transcode(AVAsset *asset, AVAssetTrack *track, AVAssetTrack *audio, Object args) {
     NSString *path = args[@"output"];
     if (!path.isAbsolutePath || [NSFileManager.defaultManager fileExistsAtPath:path]) return Failure(@"Expected new absolute output path");
@@ -309,7 +317,7 @@ static Object Transcode(AVAsset *asset, AVAssetTrack *track, AVAssetTrack *audio
     NSURL *temp = [NSURL fileURLWithPath:[path.stringByDeletingLastPathComponent stringByAppendingPathComponent:name]];
     @try {
         BOOL hardware = YES;
-        NSString *error = Encode(asset,track,audio,args,temp,hardware);
+        NSString *error = TryEncode(asset,track,audio,args,temp,hardware);
 #if defined(__x86_64__)
         // Intel VideoToolbox encoder capabilities vary by CPU/GPU generation and VM.
         // Retry only with a fresh file and explicitly disable hardware on the second attempt.
@@ -317,7 +325,7 @@ static Object Transcode(AVAsset *asset, AVAssetTrack *track, AVAssetTrack *audio
             NSString *hardwareError = error;
             [NSFileManager.defaultManager removeItemAtURL:temp error:nil];
             hardware = NO;
-            error = Encode(asset,track,audio,args,temp,hardware);
+            error = TryEncode(asset,track,audio,args,temp,hardware);
             if (error) return Failure([NSString stringWithFormat:@"Hardware: %@; software: %@",hardwareError,error]);
         }
 #endif

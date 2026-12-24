@@ -1,0 +1,364 @@
+diff --git a/compiler/codegen/target_profile.blood b/compiler/codegen/target_profile.blood
+index c2da069..9e775fe 100644
+--- a/compiler/codegen/target_profile.blood
++++ b/compiler/codegen/target_profile.blood
+@@ -91,7 +91,7 @@ pub fn compiler.apple_os_runs_on_mac(os: TargetOsKind) -> bool {
+ pub fn compiler.apple_link_triple(t: LlvmTarget) -> str {
+     match t {
+         LlvmTarget.Aarch64MacOs => "arm64-apple-macosx15.0",
+-        LlvmTarget.X86_64MacOs => "x86_64-apple-macosx15.0",
++        LlvmTarget.X86_64MacOs => "x86_64-apple-macosx14.0",
+         _ => target_profile(t).triple(),
+     }
+ }
+@@ -906,10 +906,11 @@ priv fn parse_triple_checked(name: str) -> Result<ParsedTarget, AppleTripleRejec
+                 match triple_os_version(os_part) {
+                     .Some(specified) => {
+                         if os_part.starts_with("darwin") {
+-                            if specified.major < DARWIN_MIN_MAJOR {
++                            let min_major: u16 = if p.target is .X86_64MacOs { 23u16 } else { DARWIN_MIN_MAJOR }
++                            if specified.major < min_major {
+                                 return .Err(.BelowDarwinFloor {
+                                     target: p.target,
+-                                    min_major: DARWIN_MIN_MAJOR,
++                                    min_major,
+                                 })
+                             }
+                         } else if apple_triple_floor(p.target) is .Some(floor)
+diff --git a/compiler/drive/build/targets_tests.blood b/compiler/drive/build/targets_tests.blood
+index a587872..568a4d1 100644
+--- a/compiler/drive/build/targets_tests.blood
++++ b/compiler/drive/build/targets_tests.blood
+@@ -351,7 +351,7 @@ test "K2 --emit-ir refuses macOS triples below 15.0 and malformed versions while
+             }),
+             root,
+         )?
+-        assert mac_x64.code == 1 && mac_x64.text.contains("x86_64-apple-macosx15.0")
++        assert mac_x64.code == 1 && mac_x64.text.contains("x86_64-apple-macosx14.0")
+         assert !std.sys.Fs.exists("$dir/mac-x64")?
+ 
+         let dar23 = tgt_run(
+diff --git a/compiler/drive_core/target_tests.blood b/compiler/drive_core/target_tests.blood
+index 910a3de..2f19d46 100644
+--- a/compiler/drive_core/target_tests.blood
++++ b/compiler/drive_core/target_tests.blood
+@@ -191,7 +191,7 @@ test "projects Linux, macOS, Windows and WebAssembly x64 and arm64 targets from
+     }
+ 
+     // macOS x64 & arm64
+-    for spell in ["macos-x64", "x86_64-apple-darwin", "amd64-apple-darwin", "x86_64-apple-darwin24.0.0", "x86_64-apple-macosx15.0", "x86_64-apple-macos"] {
++    for spell in ["macos-x64", "x86_64-apple-darwin", "amd64-apple-darwin", "x86_64-apple-darwin24.0.0", "x86_64-apple-macosx15.0", "x86_64-apple-macosx14.0", "x86_64-apple-darwin23.1.0", "x86_64-apple-macos"] {
+         let t = Target.parse(spell)?
+         assert t == MACOS_X64
+         assert t.arch() == compiler.TargetArch.X86_64 && t.os() == compiler.TargetOsKind.MacOs
+@@ -446,10 +446,10 @@ test "invalid names, bare architectures and unsupported combinations fail Target
+         "arm64-apple-macosx15.0-simulator",
+         "arm64-apple-macosx15.0-macabi",
+         "x86_64-apple-macosx10.13",
+-        "x86_64-apple-macosx14.0",
++        "x86_64-apple-macosx13.9",
+         "arm64-apple-darwin0",
+         "arm64-apple-darwin23",
+-        "x86_64-apple-darwin23.1.0",
++        "x86_64-apple-darwin22.9.0",
+         "arm64-apple-macosx65536.0",
+         "arm64-apple-darwin65536.0",
+         "x86_64-apple-tvos17.0",
+diff --git a/compiler/drive_core/toolchain/link_apple.blood b/compiler/drive_core/toolchain/link_apple.blood
+index bd8c350..8f36d72 100644
+--- a/compiler/drive_core/toolchain/link_apple.blood
++++ b/compiler/drive_core/toolchain/link_apple.blood
+@@ -397,9 +397,9 @@ priv fn link_static_archive_unsupported(plan: view LinkPlan, inputs: LinkInputs)
+     let is_apple = target.obj_format() is compiler.ObjFormat.MachO
+     let is_linux = link_is_linux_elf(target)
+     if !is_apple && !is_linux {
+-        return Option<str>.Some("static archives are supported for arm64 Apple and Linux ELF targets only; target '${target.triple()}' has no static archive writer")
++        return Option<str>.Some("static archives are supported for macOS x86_64, arm64 Apple and Linux ELF targets only; target '${target.triple()}' has no static archive writer")
+     }
+-    if is_apple && !link_is_apple_arm64(target) {
++    if is_apple && !link_is_apple_arm64(target) && !(target.llvm_target() is compiler.LlvmTarget.X86_64MacOs) {
+         return Option<str>.Some("static archives support Blood's arm64 Apple slices only (macos-arm64, ios-arm64, ios-sim-arm64, maccatalyst-arm64, tvos-arm64, tvos-sim-arm64, visionos-arm64, visionos-sim-arm64, watchos-arm64, watchos-sim-arm64); target '${target.triple()}' is not one of them")
+     }
+     let link_only = inputs.libs.len() + inputs.lib_dirs.len() + inputs.frameworks.len() + inputs.ld_flags.len()
+@@ -431,10 +431,11 @@ pub struct StaticlibPrelinkSpec {
+     filelist: str,
+     exp: str,
+     out: str,
++    arch: str = "arm64",
+ }
+ 
+ pub fn staticlib_prelink_argv(spec: StaticlibPrelinkSpec) -> Vec<str> {
+-    let argv: Vec<str> = ["-r", "-arch", "arm64", "-exported_symbols_list", safe_arg_path(spec.exp)]
++    let argv: Vec<str> = ["-r", "-arch", spec.arch.clone(), "-exported_symbols_list", safe_arg_path(spec.exp)]
+     let renamed = cdylib_host_hooks_for(spec.pfx)
+     for i in 0..renamed.len() {
+         argv.push("-alias")
+@@ -486,7 +487,7 @@ pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scr
+         let prelink_obj = link_apple_stage_out(scratch.rsp, "prelink.o")?
+         created_stage_dir = true
+         let ld = std.sys.command(apple_xcrun_find("ld", "/usr/bin/ld"))
+-        let spec = StaticlibPrelinkSpec { pfx: move pfx, filelist: filelist.clone(), exp: prelink_exp.clone(), out: prelink_obj.clone() }
++        let spec = StaticlibPrelinkSpec { pfx: move pfx, filelist: filelist.clone(), exp: prelink_exp.clone(), out: prelink_obj.clone(), arch: if plan.target.arch() is compiler.TargetArch.X86_64 { "x86_64" } else { "arm64" } }
+         for a in staticlib_prelink_argv(spec) { std.sys.arg(mut ld, a) }
+         link_run_tool(ld, "prelink ${plan.out_path}", Option<Target>.None)?
+         write_rsp(filelist, "${prelink_obj}\n")?
+diff --git a/compiler/drive_core/toolchain/link_apple_tests.blood b/compiler/drive_core/toolchain/link_apple_tests.blood
+index 37f7c5e..6226c13 100644
+--- a/compiler/drive_core/toolchain/link_apple_tests.blood
++++ b/compiler/drive_core/toolchain/link_apple_tests.blood
+@@ -150,7 +150,9 @@ test "drive test_runner: static archives are not images, not shared, and reject
+         }
+         let x64_plan = LinkPlan { target: MACOS_X64, ..plan.clone() }
+         assert link_static_archive_unsupported(plan, LinkInputs { libs: ["z"] }) is Option.Some(why2) && why2.contains("-l/-L/-framework")
+-        assert link_static_archive_unsupported(x64_plan, LinkInputs {}) is Option.Some(why3) && why3.contains("arm64")
++        assert link_static_archive_unsupported(x64_plan, LinkInputs {}) is Option.None
++        let x64_argv = staticlib_prelink_argv(StaticlibPrelinkSpec { pfx: "liba", filelist: "f", exp: "e", out: "o", arch: "x86_64" })
++        assert x64_argv[2] == "x86_64"
+     }
+ }
+ 
+@@ -224,17 +226,17 @@ test "drive test_runner: every Apple app destination names its own SDK and stati
+     assert mac14_msg.contains("arm64-apple-macosx15.0")
+         && mac14_msg.contains("MACOSX_DEPLOYMENT_TARGET")
+     let mac_x64_msg = apple_target_refusal("x86_64-apple-macosx10.13") ?? ""
+-    assert mac_x64_msg.contains("15.0 floor")
+-        && mac_x64_msg.contains("x86_64-apple-macosx15.0")
++    assert mac_x64_msg.contains("14.0 floor")
++        && mac_x64_msg.contains("x86_64-apple-macosx14.0")
+         && mac_x64_msg.contains("macos-x64")
+         && mac_x64_msg.contains("MACOSX_DEPLOYMENT_TARGET")
+     assert (apple_target_refusal("arm64-macosx13.0") ?? "").contains("arm64-apple-macosx15.0")
+     assert (apple_target_refusal("arm64-unknown-macosx13.0") ?? "")
+         .contains("arm64-apple-macosx15.0")
+-    assert (apple_target_refusal("x86_64-macosx10.13") ?? "").contains("x86_64-apple-macosx15.0")
+-    let dar23_msg = apple_target_refusal("x86_64-apple-darwin23.1.0") ?? ""
+-    assert dar23_msg.contains("Darwin 24+")
+-        && dar23_msg.contains("x86_64-apple-macosx15.0")
++    assert (apple_target_refusal("x86_64-macosx10.13") ?? "").contains("x86_64-apple-macosx14.0")
++    let dar23_msg = apple_target_refusal("x86_64-apple-darwin22.1.0") ?? ""
++    assert dar23_msg.contains("Darwin 23+")
++        && dar23_msg.contains("x86_64-apple-macosx14.0")
+         && dar23_msg.contains("macos-x64")
+         && dar23_msg.contains("MACOSX_DEPLOYMENT_TARGET")
+     assert (apple_target_refusal("arm64-apple-darwin0") ?? "").contains("Darwin 24+")
+diff --git a/compiler/drive_core/toolchain/manage.blood b/compiler/drive_core/toolchain/manage.blood
+index 1e962e0..4d42263 100644
+--- a/compiler/drive_core/toolchain/manage.blood
++++ b/compiler/drive_core/toolchain/manage.blood
+@@ -79,7 +79,8 @@ pub fn toolchain_host_platform() -> Result<str, str> {
+ 
+ priv fn toolchain_host_platform_for(os: std.os.Os, cpu: Option<std.os.CpuArch>) -> Result<str, str> {
+     match (os, cpu) {
+-        (.MacOs, .Some(.Aarch64)) => Result.Ok("macos-arm64")
++        (.MacOs, .Some(.Aarch64)) => Result.Ok("macos-arm64"),
++        (.MacOs, .Some(.X86_64)) => Result.Ok("macos-x86_64")
+         (.Linux, .Some(.X86_64)) => Result.Ok("linux-x86_64")
+         (.Linux, .Some(.Aarch64)) => Result.Ok("linux-arm64")
+         (.Windows, _) => Result.Err("automatic install is not yet supported on Windows; use tools/install/install.ps1 with -InstallRoot to preserve .blood-proof-mtimes")
+diff --git a/compiler/drive_core/toolchain/update.blood b/compiler/drive_core/toolchain/update.blood
+index 7adf943..ca3e91e 100644
+--- a/compiler/drive_core/toolchain/update.blood
++++ b/compiler/drive_core/toolchain/update.blood
+@@ -28,6 +28,7 @@ pub struct UpdateReleaseInfo {
+ priv fn update_target_key_for(os: std.os.Os, cpu: Option<std.os.CpuArch>) -> Option<str> {
+     match (os, cpu) {
+         (.MacOs, .Some(.Aarch64)) => Option<str>.Some("macos-arm64"),
++        (.MacOs, .Some(.X86_64)) => Option<str>.Some("macos-x64"),
+         (.Linux, .Some(.X86_64)) => Option<str>.Some("linux-x64"),
+         (.Linux, .Some(.Aarch64)) => Option<str>.Some("linux-arm64"),
+         (.Windows, .Some(.X86_64)) => Option<str>.Some("windows-x64"),
+diff --git a/compiler/drive_core/toolchain/update_tests.blood b/compiler/drive_core/toolchain/update_tests.blood
+index 234f28a..3a96124 100644
+--- a/compiler/drive_core/toolchain/update_tests.blood
++++ b/compiler/drive_core/toolchain/update_tests.blood
+@@ -215,7 +215,7 @@ test "update_target_key_for maps supported targets and rejects others" {
+     assert update_target_key_for(std.os.Os.Linux, Option.Some(std.os.CpuArch.X86_64)) == Option<str>.Some("linux-x64")
+     assert update_target_key_for(std.os.Os.Windows, Option.Some(std.os.CpuArch.X86_64)) == Option<str>.Some("windows-x64")
+     assert update_target_key_for(std.os.Os.MacOs, Option.Some(std.os.CpuArch.Aarch64)) == Option<str>.Some("macos-arm64")
+-    assert update_target_key_for(std.os.Os.MacOs, Option.Some(std.os.CpuArch.X86_64)) is Option.None
++    assert update_target_key_for(std.os.Os.MacOs, Option.Some(std.os.CpuArch.X86_64)) == Option<str>.Some("macos-x64")
+     assert update_target_key_for(std.os.Os.Linux, Option.Some(std.os.CpuArch.Aarch64)) == Option<str>.Some("linux-arm64")
+     assert update_target_key_for(std.os.Os.Windows, Option.Some(std.os.CpuArch.Aarch64)) is Option.None
+     assert update_target_key_for(std.os.Os.Linux, Option.None) is Option.None
+diff --git a/compiler/emit/cc.blood b/compiler/emit/cc.blood
+index 0da081f..2c4b985 100644
+--- a/compiler/emit/cc.blood
++++ b/compiler/emit/cc.blood
+@@ -167,7 +167,7 @@ priv fn cc_macos_triple_prefix(target: blood.drive_core.Target) -> Option<str> {
+ /// (`Aarch64MacOs`, `X86_64MacOs`) when valid; other targets and Apple app slices stay untouched.
+ priv fn cc_effective_target_flag_with(target: blood.drive_core.Target, macos_deployment_target: str) -> str {
+     if cc_macos_triple_prefix(target) is Option.Some { value: prefix }
+-        && cc_parse_macos_deployment_target(macos_deployment_target) is Option.Some { value: ver }
++        && cc_parse_macos_deployment_target(macos_deployment_target, if target.llvm_target() is compiler.LlvmTarget.X86_64MacOs { 0u16 } else { MACOS_VERSION_MINOR_MIN }) is Option.Some { value: ver }
+     {
+         return "${prefix}${cc_macos_deployment_target_text(ver)}"
+     }
+@@ -188,7 +188,7 @@ priv fn cc_identity_macos_target_flag(cc: CcIdentity, target: blood.drive_core.T
+     for f in tcc.flags {
+         if f.starts_with(prefix) {
+             let suffix = f[prefix.len..f.len].clone()
+-            if suffix == std.text.trim(suffix) && cc_parse_macos_deployment_target(suffix) is Option.Some { value: ver } {
++            if suffix == std.text.trim(suffix) && cc_parse_macos_deployment_target(suffix, if target.llvm_target() is compiler.LlvmTarget.X86_64MacOs { 0u16 } else { MACOS_VERSION_MINOR_MIN }) is Option.Some { value: ver } {
+                 found = Option.Some { value: "${prefix}${cc_macos_deployment_target_text(ver)}" }
+             }
+         }
+diff --git a/compiler/emit/cc/probe.blood b/compiler/emit/cc/probe.blood
+index 9925d64..9a42154 100644
+--- a/compiler/emit/cc/probe.blood
++++ b/compiler/emit/cc/probe.blood
+@@ -601,7 +601,7 @@ priv fn cc_parse_macos_version_part(part: str, max_val: u16) -> Option<u16> {
+ /// `[[MacOsVersion]]` bounds (`14.4` minimum). Unset, empty, malformed, or below-floor values
+ /// return `None` so callers keep the default `15.0` pin (matching
+ /// `cc_resolve_cpu_override_for_host`).
+-priv fn cc_parse_macos_deployment_target(raw: str) -> Option<MacOsVersion> {
++priv fn cc_parse_macos_deployment_target(raw: str, minor_min: u16 = MACOS_VERSION_MINOR_MIN) -> Option<MacOsVersion> {
+     let t = std.text.trim(raw)
+     if t.len == 0u64 { return Option<MacOsVersion>.None }
+     let parts = std.text.split(t, ".")
+@@ -616,7 +616,7 @@ priv fn cc_parse_macos_deployment_target(raw: str) -> Option<MacOsVersion> {
+         }
+         value
+     } else { 0u16 }
+-    if major == MACOS_VERSION_MAJOR_MIN && minor < MACOS_VERSION_MINOR_MIN {
++    if major == MACOS_VERSION_MAJOR_MIN && minor < minor_min {
+         return Option<MacOsVersion>.None
+     }
+     let patch: u16 = if parts.len() == 3u64 {
+diff --git a/compiler/emit/cc_tests.blood b/compiler/emit/cc_tests.blood
+index 0cdb5a4..69cded3 100644
+--- a/compiler/emit/cc_tests.blood
++++ b/compiler/emit/cc_tests.blood
+@@ -685,7 +685,7 @@ test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets a
+     assert mac_rel[0] == "-O3" && mac_rel[1] == "-flto=thin" && mac_rel[2] == "-mcpu=apple-m1" && !mac_rel.contains("-faddrsig")
+     assert mac_rel[mac_rel.len() - 1] == "--target=arm64-apple-macosx15.0"
+     let intel = cc_identity_flags(blood.drive_core.EmitPurpose.Test, "x86_64-apple-darwin23.1.0", "", blood.drive_core.LtoMode.Thin)
+-    assert intel[intel.len() - 1] == "--target=x86_64-apple-macosx15.0" && !intel.contains("-faddrsig")
++    assert intel[intel.len() - 1] == "--target=x86_64-apple-macosx14.0" && !intel.contains("-faddrsig")
+     assert !cc_identity_flags(.Test, "arm64-apple-ios17.4", "", .Off).contains("-faddrsig")
+     let linux = cc_identity_flags(blood.drive_core.EmitPurpose.Test, "x86_64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin)
+     assert linux.len() == 11 && linux[0] == "-O0" && linux[1] == "-gline-tables-only" && linux[2] == "-march=x86-64-v3" && linux[linux.len() - 1] == "--target=x86_64-unknown-linux-gnu"
+@@ -4237,7 +4237,7 @@ test "MACOSX_DEPLOYMENT_TARGET parser validates format, bounds, whitespace, and
+         assert cc_compile_target_flag_with("arm64-apple-darwin", empty) == "--target=arm64-apple-macosx15.0"
+         assert cc_compile_target_flag_with("aarch64-apple-darwin", empty) == "--target=arm64-apple-macosx15.0"
+         assert cc_compile_target_flag_with("arm64-apple-darwin27.0.0", empty) == "--target=arm64-apple-macosx15.0"
+-        assert cc_compile_target_flag_with("x86_64-apple-darwin24.0.0", empty) == "--target=x86_64-apple-macosx15.0"
++        assert cc_compile_target_flag_with("x86_64-apple-darwin24.0.0", empty) == "--target=x86_64-apple-macosx14.0"
+     }
+ 
+     // Valid spellings normalize canonical major.minor (or major.minor.patch when patch > 0).
+@@ -4274,14 +4274,20 @@ test "MACOSX_DEPLOYMENT_TARGET parser validates format, bounds, whitespace, and
+         "abc", "14.", ".14", ".", "..", "14..1", "14.2.", "14.2.1.0",
+         "-1", "-14.0", "+14.0", "14.-1", "14. 5", "14 .5", "14 5", "14.5a", "14_0",
+         "0", "0.0", "9", "9.99", "10.14", "10.15", "11.0", "13.0",
+-        "14", "14.0", "14.0.0", "14.2.1", "14.3", "14.3.99",
+         "14.100", "14.0.100", "14.255", "14.256", "14.999",
+         "1000.0", "65535.255.255", "99999.0", "99999999999999999999.0",
+     ]
+     for bad in invalid {
+         assert cc_parse_macos_deployment_target(bad) is Option.None
+         assert cc_compile_target_flag_with("arm64-apple-darwin", bad) == "--target=arm64-apple-macosx15.0"
+-        assert cc_compile_target_flag_with("x86_64-apple-darwin", bad) == "--target=x86_64-apple-macosx15.0"
++        assert cc_compile_target_flag_with("x86_64-apple-darwin", bad) == "--target=x86_64-apple-macosx14.0"
++    }
++
++    for old in ["14", "14.0", "14.0.0", "14.2.1", "14.3", "14.3.99"] {
++        assert cc_parse_macos_deployment_target(old) is Option.None
++        let Option.Some { value: v } = cc_parse_macos_deployment_target(old, 0u16) else { assert false; return }
++        assert cc_compile_target_flag_with("x86_64-apple-darwin", old) == "--target=x86_64-apple-macosx${cc_macos_deployment_target_text(v)}"
++        assert cc_compile_target_flag_with("arm64-apple-darwin", old) == "--target=arm64-apple-macosx15.0"
+     }
+ 
+     // Non-macOS targets, Apple app slices, blank, and unrecognized triples stay untouched.
+@@ -4358,7 +4364,7 @@ test "MACOSX_DEPLOYMENT_TARGET flows to libLLVM, emit-ir, link argv, and cache k
+     let nc_arm = emit_ir_native_cflags("arm64-apple-darwin", cc_1421.clone(), [], [])?
+     assert nc_arm.contains("--target=arm64-apple-macosx14.5.1")
+     let nc_x64 = emit_ir_native_cflags("x86_64-apple-darwin", cc_1421.clone(), [], [])?
+-    assert nc_x64.contains("--target=x86_64-apple-macosx15.0")
++    assert nc_x64.contains("--target=x86_64-apple-macosx14.0")
+ 
+     // cc_link_inputs_for_target prepends -target <triple> only for non-default macOS image links.
+     let raw_in = blood.drive_core.LinkInputs { ld_flags: ["-Wl,-search_paths_first"] }
+diff --git a/compiler/emit/native_tests.blood b/compiler/emit/native_tests.blood
+index b612c88..0caa121 100644
+--- a/compiler/emit/native_tests.blood
++++ b/compiler/emit/native_tests.blood
+@@ -681,7 +681,7 @@ priv fn nn_target_refused(text: str) -> bool {
+ 
+ test "link_target_flag pins every Apple destination's deployment floor and nothing elsewhere" {
+     assert nn_link_target_flag("arm64-apple-darwin27.0.0")? == "--target=arm64-apple-macosx15.0"
+-    assert nn_link_target_flag(" x86_64-apple-darwin ")? == "--target=x86_64-apple-macosx15.0"
++    assert nn_link_target_flag(" x86_64-apple-darwin ")? == "--target=x86_64-apple-macosx14.0"
+     assert nn_link_target_flag("aarch64-apple-darwin")? == "--target=arm64-apple-macosx15.0"
+     assert nn_link_target_flag("arm64-apple-ios")? == "--target=arm64-apple-ios17.4"
+     assert nn_link_target_flag("arm64-apple-ios17.4")? == "--target=arm64-apple-ios17.4"
+diff --git a/compiler/emit/std_archive.blood b/compiler/emit/std_archive.blood
+index 265197a..1443c1f 100644
+--- a/compiler/emit/std_archive.blood
++++ b/compiler/emit/std_archive.blood
+@@ -150,6 +150,7 @@ pub fn std_archive_supported_target(target: compiler.LlvmTarget) -> bool {
+     target is compiler.LlvmTarget.X86_64Linux
+         | compiler.LlvmTarget.Aarch64Linux
+         | compiler.LlvmTarget.Aarch64MacOs
++        | compiler.LlvmTarget.X86_64MacOs
+ }
+ 
+ /// Canonical digest-bound archive filename (`libblood_std-<64-hex>.a`).
+diff --git a/compiler/emit/std_archive/build.blood b/compiler/emit/std_archive/build.blood
+index 29ebb53..2420654 100644
+--- a/compiler/emit/std_archive/build.blood
++++ b/compiler/emit/std_archive/build.blood
+@@ -167,7 +167,7 @@ priv fn std_archive_check_pack_host(target: compiler.LlvmTarget, triple: str) fa
+     if std.os.windows() || !std_archive_supported_target(target) {
+         fail .InvalidTarget(triple.clone())
+     }
+-    if target is .Aarch64MacOs && !std.os.macos() {
++    if (target is .Aarch64MacOs | .X86_64MacOs) && !std.os.macos() {
+         fail .BodyGap { item: "std-archive", reason: "packing $triple requires a macOS host (Apple libtool)" }
+     }
+ }
+@@ -214,7 +214,7 @@ priv fn std_archive_pack_a(
+             std.sys.arg(mut c, "@../$rsp_name")
+             c
+         }
+-        compiler.LlvmTarget.Aarch64MacOs => {
++        compiler.LlvmTarget.Aarch64MacOs | compiler.LlvmTarget.X86_64MacOs => {
+             let libtool_prog = blood.drive_core.apple_xcrun_find("libtool", "/usr/bin/libtool")
+             let c = std.sys.command(libtool_prog)
+             c.cwd = members_dir
+diff --git a/compiler/llvm/target_profile_tests.blood b/compiler/llvm/target_profile_tests.blood
+index 0729ac4..cabfa4e 100644
+--- a/compiler/llvm/target_profile_tests.blood
++++ b/compiler/llvm/target_profile_tests.blood
+@@ -228,7 +228,7 @@ test "the ten Apple arm64 rows share Darwin facts and state SDK, triple and floo
+     assert apple_link_triple(LlvmTarget.Aarch64MacOs) == "arm64-apple-macosx15.0"
+     assert (apple_sdk(mac.os) ?? AppleSdk.WatchSimulator) is AppleSdk.MacOsx
+     assert (apple_sdk(TargetOsKind.MacOs) ?? AppleSdk.WatchSimulator).name() == "macosx"
+-    assert apple_link_triple(LlvmTarget.X86_64MacOs) == "x86_64-apple-macosx15.0"
++    assert apple_link_triple(LlvmTarget.X86_64MacOs) == "x86_64-apple-macosx14.0"
+ 
+     let ios = target_profile(LlvmTarget.Aarch64Ios)
+     assert (apple_sdk(ios.os) ?? AppleSdk.MacOsx) is AppleSdk.IphoneOs
+@@ -307,7 +307,7 @@ test "an Apple triple below its destination floor is refused, never raised" {
+         "x86_64-apple-macosx", "x86_64-apple-macos", "x86_64-apple-macosx15",
+         "x86_64-apple-macosx15.0", "x86_64-apple-macosx015.0", "x86_64-apple-macosx15.0.0",
+         "x86_64-macosx15.0", "x86_64-unknown-macosx15.0", "x86_64-apple-macos15.4",
+-        "x86_64-apple-macosx26.0", "x86_64-apple-darwin", "x86_64-apple-darwin24",
++        "x86_64-apple-macosx26.0", "x86_64-apple-macosx14.0", "x86_64-apple-darwin23.1.0", "x86_64-macosx14.0", "x86_64-apple-darwin", "x86_64-apple-darwin24",
+         "x86_64-apple-darwin24.0.0", "x86_64-apple-darwin25",
+     ] {
+         assert target_from_triple(ok_x64) == .Some(.X86_64MacOs)
+@@ -318,11 +318,11 @@ test "an Apple triple below its destination floor is refused, never raised" {
+         "arm64-apple-macos13", "arm64-apple-macos14.0", "ARM64-APPLE-MACOSX13.0",
+         "ARM64-APPLE-MACOSX15.0", "arm64-apple-macosx15.0-simulator",
+         "arm64-apple-macosx15.0-macabi", "x86_64-apple-macosx10.13", "x86_64-apple-macosx13.0",
+-        "x86_64-apple-macosx14.0", "amd64-apple-macos13.0", "arm64-macosx13.0",
+-        "arm64-unknown-macosx13.0", "x86_64-macosx14.0", "arm64-apple-macosx0.0",
++        "x86_64-apple-macosx13.9", "amd64-apple-macos13.0", "arm64-macosx13.0",
++        "arm64-unknown-macosx13.0", "x86_64-macosx13.9", "arm64-apple-macosx0.0",
+         "arm64-apple-darwin0", "arm64-apple-darwin14.0.0", "arm64-apple-darwin23",
+         "arm64-apple-darwin23.1.0", "arm64-apple-darwin23.9.9", "x86_64-apple-darwin0",
+-        "x86_64-apple-darwin23", "x86_64-apple-darwin23.1.0", "arm64-apple-macosx65536.0",
++        "x86_64-apple-darwin22", "x86_64-apple-darwin22.9.0", "arm64-apple-macosx65536.0",
+         "arm64-apple-macosx15.65536", "x86_64-apple-macos65536.0", "arm64-apple-darwin65536.0",
+         "arm64-apple-darwin24.65536", "arm64-apple-macosx.", "arm64-apple-macosx15.",
+         "arm64-apple-macosx15..0", "arm64-apple-macosx13.0abc", "arm64-apple-macosxx",
