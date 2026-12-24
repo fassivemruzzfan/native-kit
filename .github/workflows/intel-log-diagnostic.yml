@@ -1,0 +1,76 @@
+name: Inspect Intel build diagnostic
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/intel-log-diagnostic.yml']
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Numeric job ID from this repository'
+        required: true
+        type: string
+        default: '159543966035'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read this repository's completed job log
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ inputs.job_id || '159543966035' }}
+        run: |
+          set -euo pipefail
+          [[ "$JOB_ID" =~ ^[0-9]{1,20}$ ]] || { echo "Invalid job ID"; exit 2; }
+          # curl does not forward Authorization to the redirected storage host.
+          # Keep the original bytes on this ephemeral runner; no artifact upload.
+          curl --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --connect-timeout 10 --max-time 150 --max-filesize 536870912 \
+            -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB_ID}/logs" \
+            -o "$RUNNER_TEMP/native-job.log"
+      - name: Summarize bounded, sanitized diagnostics
+        shell: python
+        run: |
+          import collections, os, re, secrets
+          logs = os.path.join(os.environ["RUNNER_TEMP"], "native-job.log")
+          ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+          signal = re.compile(r"error:|fatal:|undefined symbol|symbol.{0,40}(not found|undefined)|"
+                              r"\bld:|\bdyld(?:\[\d+\])?:|segmentation fault|illegal instruction|"
+                              r"\bkilled\b|unsupported relocation|subtraction expression|"
+                              r"unknown argument|cannot |can't |bootstrap:|aborted|trap:|"
+                              r"mismatch|not a verified|not found|command not found|"
+                              r"Process completed with exit code", re.I)
+          secret = re.compile(r"authorization|credential|password|secret|github_pat_|gh[pousr]_|"
+                              r"\b(token|sig|signature|bearer|access_key|private_key)\b", re.I)
+          urls = re.compile(r"(?:https?|ssh)://\S+", re.I)
+          first = []
+          last = collections.deque(maxlen=12)
+          count = 0
+          with open(logs, "rb") as f:
+              for raw in f:
+                  # Drop the common timestamp and shell-control metadata. Never execute/publish raw logs.
+                  t = ansi.sub("", raw[:12000].decode("utf-8", "replace")).strip()
+                  t = re.sub(r"^\d{4}-\d\d-\d\dT\S+Z\s+", "", t)
+                  if t.startswith(("##[group]", "##[endgroup]", "[command]")) or secret.search(t):
+                      continue
+                  if not signal.search(t):
+                      continue
+                  s = "".join(c if 32 <= ord(c) < 127 else " " for c in urls.sub("<URL>", t))
+                  s = s.replace("::", ": :")[:420]
+                  count += 1
+                  if s not in first and len(first) < 16:
+                      first.append(s)
+                  elif s not in first and s not in last:
+                      last.append(s)
+          print(f"Job log bytes: {os.path.getsize(logs)}; matching diagnostic lines: {count}")
+          marker = secrets.token_hex(20)
+          print(f"::stop-commands::{marker}")
+          for s in [*first, *last]:
+              print("original job | " + s)
+          print(f"::{marker}::")
