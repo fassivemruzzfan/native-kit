@@ -1,0 +1,349 @@
+diff --git a/compiler/asm/native/closure.blood b/compiler/asm/native/closure.blood
+index b2cfa72..b52ff0c 100644
+--- a/compiler/asm/native/closure.blood
++++ b/compiler/asm/native/closure.blood
+@@ -31,7 +31,17 @@ priv fn checked_i32(n: u64) -> Option<i32> {
+     if n > 0x7fff_ffffu64 { .None } else { .Some(n.to_i32()) }
+ }
+ fn NativeCode.address(mut c: NativeCode, d: G, move name: str) {
+-    if c.x86() { let sym = x64_object_name(c.on, move name); x64_mov_got(mut c.x, d.x(), move sym) }
++    if c.darwin_provider_edges {
++        // A GOT-loaded address must be the defining object's address, not the address
++        // of a tail stub. The sealed getter is a leaf that only writes RAX and flags
++        // are unchanged. Preserve a live RAX and the caller's stack alignment.
++        if d.x() != Reg64.Rax { c.x.bytes.push_u8(0x50); c.x.bytes.push_u8(0x50) }
++        x64_call_got(mut c.x, "${ARM64_CONST_GETTER}_$name")
++        if d.x() != Reg64.Rax {
++            mov_rr(mut c.x, d.x(), .Rax)
++            c.x.bytes.push_u8(0x58); c.x.bytes.push_u8(0x58)
++        }
++    } else if c.x86() { let sym = x64_object_name(c.on, move name); x64_mov_got(mut c.x, d.x(), move sym) }
+     else { bl_sym(mut c.a, "$ARM64_CONST_GETTER$name"); c.mov(d, .A0) }
+ }
+ priv fn NativeCode.init_fn(mut c: NativeCode, b: NativeBody, dst: u32, code: u32) fails { NativeGap } {
+diff --git a/compiler/asm/native/emit.blood b/compiler/asm/native/emit.blood
+index 2caf51d..1b3f580 100644
+--- a/compiler/asm/native/emit.blood
++++ b/compiler/asm/native/emit.blood
+@@ -104,6 +104,7 @@ struct NativeCode {
+     ii: u64 = 0
+     scan: NativeScan = native_empty_scan()
+     on: LlvmTarget
++    darwin_provider_edges: bool = false
+     x: X64Asm = x64_new()
+     a: Arm64Asm = a64_new()
+     pool_entries: Vec<ObjSymDef> = []
+diff --git a/compiler/asm/native/ffi.blood b/compiler/asm/native/ffi.blood
+index 70b40d3..aff1c2f 100644
+--- a/compiler/asm/native/ffi.blood
++++ b/compiler/asm/native/ffi.blood
+@@ -298,6 +298,10 @@ priv fn NativeCode.c_invoke(mut c: NativeCode, b: NativeBody, dst: u32, p: Nativ
+     if sig.kind is .Indirect {
+         c.ld(.Ptr, .Sp, p.area().to_i32())
+         if c.x86() { call_r(mut c.x, .R11) } else { blr(mut c.a, .X11) }
++    } else if c.darwin_provider_edges {
++        // Link foreign libraries in the provider, not via an invented libSystem import.
++        let physical = x64_c_name(c.on, false, sig.symbol)
++        x64_call_got(mut c.x, "${ARM64_C_IMPORT}_$physical")
+     } else if !c.x86() && b.dev { bl_sym(mut c.a, "${ARM64_C_IMPORT}_${sig.symbol}") }
+     else { c.call_c(b, sig.symbol) }
+ }
+diff --git a/compiler/asm/native/intrinsics.blood b/compiler/asm/native/intrinsics.blood
+index fd64fec..17eb187 100644
+--- a/compiler/asm/native/intrinsics.blood
++++ b/compiler/asm/native/intrinsics.blood
+@@ -265,10 +265,20 @@ fn NativeCode.interrupt_set(mut c: NativeCode, b: NativeBody) fails { NativeGap
+     c.bind(done)
+ }
+ fn NativeCode.park(mut c: NativeCode, b: NativeBody, op: ParkOp, addr: u32, expected: Option<u32>) fails { NativeGap } {
+-    // Intel Sonoma cannot call the Linux futex syscall, nor statically import
+-    // os_sync (unavailable on 14.0–14.3). Keep this unit with its LLVM provider
+-    // until the direct Program provider owns the optional parking routines.
+-    if c.on is .X86_64MacOs { fail NativeGap.Target(.DarwinParkProvider) }
++    if c.on is .X86_64MacOs {
++        if !c.darwin_provider_edges { fail NativeGap.Target(.DarwinParkProvider) }
++        if op is .Wait {
++            let exp = expected ?? fail NativeGap.Inst(.MissingWaitValue)
++            c.get(b, .Tmp, addr)?
++            c.get(b, .A1, exp)?
++            c.mov(.A0, .Tmp)
++            c.call_sym("blood_dev_park_wait")
++        } else {
++            c.get(b, .A0, addr)?
++            c.call_sym(if op is .WakeAll { "blood_dev_park_wake_all" } else { "blood_dev_park_wake_one" })
++        }
++        return
++    }
+     if c.on is .Aarch64MacOs {
+         if op is .Wait {
+             let exp = expected ?? fail NativeGap.Inst(.MissingWaitValue)
+diff --git a/compiler/asm/native.blood b/compiler/asm/native.blood
+index 662130f..df8a5d0 100644
+--- a/compiler/asm/native.blood
++++ b/compiler/asm/native.blood
+@@ -16,6 +16,7 @@ pub struct NativeSite {
+ /// Trap sites are the shared codegen records, never process pointers.
+ pub struct NativeProgram {
+     owner: str
++    pub darwin_provider_edges: bool = false
+     checks: CheckScan = check_scan()
+     thunks: Map<u32, NativeThunk> = Map.new()
+     disposers: Map<u32, str> = Map.new()
+@@ -418,6 +419,7 @@ priv fn native_check_finish(status: AsmFinish) fails { NativeGap } {
+ /// a function to satisfy the mutable assembler's borrowing discipline.
+ priv fn native_image(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on: LlvmTarget, program: Option<NativeProgram>) -> ObjImage fails { NativeGap } {
+     let c = NativeCode { on, memo: abi_memo_at(m, .B64) }
++    if on is .X86_64MacOs && program is .Some(sites) { c.darwin_provider_edges = sites.darwin_provider_edges }
+     let entries: Vec<Label> = []
+     for _ in m.functions { entries.push(c.label()) }
+     let target: Arm64Target = if on is .Aarch64MacOs { .AppleArm64 } else { .Aapcs64 }
+diff --git a/compiler/dev_arm64/intel_veneer.blood b/compiler/dev_arm64/intel_veneer.blood
+new file mode 100644
+index 0000000..b33dfd2
+--- /dev/null
++++ b/compiler/dev_arm64/intel_veneer.blood
+@@ -0,0 +1,61 @@
++/// Two-way bridges between the signed Intel Darwin image and its Program provider.
++/// All three are leaves. Body/import tails preserve SP, flags, AL and XMM arguments;
++/// the body tail uses only caller-scratch R11. An address getter returns its pointer in RAX.
++namespace blood.dev_arm64;
++
++priv fn intel_veneer_rel(mut text: binfmt.ByteSink, mut rel: Vec<compiler.RelocSite>, symbol: str, kind: compiler.RelocKind) {
++    rel.push(compiler.RelocSite { section: .Text, at: text.len(), symbol: symbol.clone(), kind, addend: -4 })
++    text.push_u32_le(0)
++}
++
++priv fn intel_veneer_object(mut b: blood.dev.Bridges, edges: Vec<blood.dev.UnitEdge>) -> Vec<u8> fails { blood.dev.BackendFault } {
++    if edges.len() == 0u64 { return [] }
++    let text = binfmt.ByteSink.new()
++    let defs: Vec<compiler.ObjSymDef> = []
++    let rel: Vec<compiler.RelocSite> = []
++    let defined = Set.new<str>()
++    let needed = Set.new<str>()
++    let _ = needed.insert(PROVIDER_ENTRIES.clone())
++    for edge in edges {
++        let raw = edge.symbol
++        if !raw.starts_with("_") || raw.len < 2u64 || raw.contains("\0") || raw == PROVIDER_ENTRIES { fail invalid("bad provider symbol $raw") }
++        let at = text.len()
++        match edge.target {
++            .Body(slot) => {
++                if !defined.insert(raw.clone()) { fail invalid("duplicate provider body $raw") }
++                if slot >= 0x20_0000u32 { fail too_large("entry table") }
++                defs.push(edge_symbol(raw, .Global, at))
++                // mov ___blood_dev_entries(%rip),%r11; lea slot*16(%r11),%r11; jmp *%r11.
++                // An aligned MOV is an acquire load on x86_64. The publication is a release store.
++                text.push_u8(0x4c); text.push_u8(0x8b); text.push_u8(0x1d)
++                intel_veneer_rel(mut text, mut rel, PROVIDER_ENTRIES, .Pc32)
++                text.push_u8(0x4d); text.push_u8(0x8d); text.push_u8(0x9b); text.push_u32_le(slot * 16u32)
++                text.push_u8(0x41); text.push_u8(0xff); text.push_u8(0xe3)
++            }
++            .Import(name) | .Address(name) => {
++                let ext = "_$name"
++                if !blood.export_name_ok(name) || ext == raw || ext == PROVIDER_ENTRIES || !defined.insert(ext.clone()) { fail invalid("bad provider import $name") }
++                blood.dev.export_bridge(mut b, name)?
++                let _ = needed.insert(raw.clone())
++                defs.push(edge_symbol(ext, .Global, at))
++                if edge.target is .Address {
++                    // Return the actual definition, even for data or a pointer also used by LLVM.
++                    text.push_u8(0x48); text.push_u8(0x8b); text.push_u8(0x05)
++                    intel_veneer_rel(mut text, mut rel, raw, .GotPcRel)
++                    text.push_u8(0xc3)
++                } else {
++                    // jmp *raw@GOTPCREL(%rip); never turn a fastcc edge into a guessed C prototype.
++                    text.push_u8(0xff); text.push_u8(0x25)
++                    intel_veneer_rel(mut text, mut rel, raw, .GotPcRel)
++                }
++            }
++        }
++    }
++    // One definition can be named by both a callable edge and an address edge.
++    // A third-party C symbol can be addressed, called, or both without duplicate nlists.
++    for sym in compiler.sorted_text(needed.items_view()) {
++        if !defined.contains(sym) { defs.push(edge_symbol(sym, .Undefined, 0u64)) }
++    }
++    let img = compiler.ObjImage { target: .X86_64, text: text.into_vec(), rodata: [], symbols: defs, relocs: rel }
++    try { compiler.macho64_object_bytes(img)? } catch { e => fail invalid("Intel provider veneers: $e") }
++}
+diff --git a/compiler/dev_arm64/provision.blood b/compiler/dev_arm64/provision.blood
+index c13cc92..705799a 100644
+--- a/compiler/dev_arm64/provision.blood
++++ b/compiler/dev_arm64/provision.blood
+@@ -9,6 +9,8 @@ pub const DEV_DYLIB: str = "libblood_rt_dev.dylib"
+ const DEV_ABI: str = "blood.dev.arm64.program.v2"
+ 
+ struct RuntimePlan {
++    // The receipt domain, compiler flags, veneer ISA and validated output CPU must agree.
++    target: compiler.LlvmTarget = .Aarch64MacOs
+     hash: str
+     clang: str
+     modules: Vec<str>
+@@ -26,7 +28,14 @@ struct ProviderReceipt {
+     exports: Vec<str>
+ }
+ 
+-priv fn provision_flags() -> Vec<str> {
++priv fn provision_flags(target: compiler.LlvmTarget) -> Vec<str> {
++    if target is .X86_64MacOs {
++        // Intel ld64 does not sign all dylibs by default. Require the same sealed
++        // export/signature contract as Apple Silicon, and never permit unresolved hooks.
++        return ["-arch", "x86_64", "-dynamiclib", "-O2", "-ffp-contract=off", "-Werror=frame-larger-than",
++            "-fno-omit-frame-pointer", "-mmacosx-version-min=14.0", "-Wl,-undefined,error", "-Wl,-adhoc_codesign",
++            "-Wl,-install_name,$RUNTIME_PATH", "-Wl,-compatibility_version,1.0.0", "-Wl,-current_version,1.0.0"]
++    }
+     ["-arch", "arm64", "-dynamiclib", "-O2", "-ffp-contract=off", "-Werror=frame-larger-than",
+         "-fno-omit-frame-pointer", "-mmacosx-version-min=15.0",
+         "-Wl,-install_name,$RUNTIME_PATH", "-Wl,-compatibility_version,1.0.0", "-Wl,-current_version,1.0.0"]
+@@ -41,23 +50,32 @@ priv fn hash_input<T: bind.Pack>(mut key: std.hash.Blake3, value: T) {
+ priv fn runtime_plan(move src: blood.dev.RuntimeSource, clang: str, identity: str) -> RuntimePlan fails { blood.dev.BackendFault } {
+     if identity == "" { fail invalid("empty runtime toolchain identity") }
+     let target = try { compiler.rt_input_target(src.rt)? } catch { compiler.BodyGap { reason } => fail invalid(reason) }
++    if !(target is .Aarch64MacOs || target is .X86_64MacOs) { fail invalid("Darwin Program provider target required") }
+     let rt = try { compiler.dev_program_rt_ir(src.rt)? } catch { compiler.BodyGap { reason } => fail invalid(reason) }
+     let b = blood.dev.runtime_support(.Program, target)?
+     startup_bridges(mut b, src.bridges)?
+-    let veneers = veneer_object(mut b, src.edges)?
++    let veneers = if target is .X86_64MacOs { intel_veneer_object(mut b, src.edges)? } else { veneer_object(mut b, src.edges)? }
+     if veneers.len() > 0 { linked_entry(mut b)? }
++    let intel = target is .X86_64MacOs
+     let flags: Vec<str> = [
+-        "-arch", "arm64", "-O2", "-ffp-contract=off", "-fno-omit-frame-pointer",
+-        "-mmacosx-version-min=15.0", "-Wno-override-module", "-Werror=frame-larger-than",
++        "-arch", if intel { "x86_64" } else { "arm64" }, "-O2", "-ffp-contract=off", "-fno-omit-frame-pointer",
++        if intel { "-mmacosx-version-min=14.0" } else { "-mmacosx-version-min=15.0" }, "-Wno-override-module", "-Werror=frame-larger-than",
+     ]
+-    if src.rt.target_attrs.cpu != "" { flags.push("-mcpu=${src.rt.target_attrs.cpu}") }
+-    let exports = compiler.sorted_text(b.exports.items_view())
++    let cpu = src.rt.target_attrs.cpu
++    if intel {
++        if cpu != "" && cpu != "generic" { flags.push("-march=$cpu") }
++    } else if cpu != "" { flags.push("-mcpu=$cpu") }
+     let modules = src.helpers
++    if intel {
++        for name in ["blood_dev_park_wait", "blood_dev_park_wake_one", "blood_dev_park_wake_all"] { blood.dev.export_bridge(mut b, name)? }
++        modules.push(compiler.intel_dev_park_ir())
++    }
++    let exports = compiler.sorted_text(b.exports.items_view())
+     modules.push(rt)
+     modules.push(b.ir)
+-    let key = std.hash.Blake3.derive_key(DEV_ABI)
++    let key = std.hash.Blake3.derive_key(if intel { "blood.dev.darwin-x64.program.v1" } else { DEV_ABI })
+     hash_input(mut key, src.rt)
+-    hash_input(mut key, provision_flags())
++    hash_input(mut key, provision_flags(target))
+     hash_input(mut key, clang)
+     hash_input(mut key, identity)
+     hash_input(mut key, src.dependencies)
+@@ -66,7 +84,7 @@ priv fn runtime_plan(move src: blood.dev.RuntimeSource, clang: str, identity: st
+     hash_input(mut key, flags)
+     hash_input(mut key, veneers)
+     for text in modules { hash_input(mut key, text) }
+-    RuntimePlan { hash: std.enc.hex_32(key.finish()), clang: clang.clone(), modules, exports, flags, toolchain: identity.clone(), veneers, link_args: src.link_args }
++    RuntimePlan { target, hash: std.enc.hex_32(key.finish()), clang: clang.clone(), modules, exports, flags, toolchain: identity.clone(), veneers, link_args: src.link_args }
+ }
+ 
+ priv fn arm64_clang_cmd(clang: str, args: Vec<str>, env: Vec<str>) -> std.sys.Command {
+@@ -382,12 +400,24 @@ priv fn darwin_export_names(names: Vec<str>) -> Vec<str> fails { blood.dev.Backe
+     compiler.sorted_text(stripped)
+ }
+ 
+-priv fn verify_provider(bytes: [u8], exports: Vec<str>) fails { blood.dev.BackendFault } {
++/// Verify the exact sealed Program bytes before publication and selected-worker loading.
++pub fn verify_provider(bytes: [u8], exports: Vec<str>, target: compiler.LlvmTarget = .Aarch64MacOs) fails { blood.dev.BackendFault } {
+     if !(binfmt.mach_magic(bytes) is .Thin64) { fail invalid("malformed development provider Mach-O") }
+     let file = binfmt.parse_macho64(bytes) ?? fail invalid("malformed development provider Mach-O")
+-    if file.header.cputype != binfmt.CPU_TYPE_ARM64 || file.header.filetype != binfmt.MH_DYLIB {
++    let cpu = match target {
++        .X86_64MacOs => binfmt.CPU_TYPE_X86_64
++        .Aarch64MacOs => binfmt.CPU_TYPE_ARM64
++        _ => fail invalid("Darwin Program provider target required")
++    }
++    if file.header.cputype != cpu || file.header.filetype != binfmt.MH_DYLIB {
+         fail invalid("unexpected development provider Mach-O header")
+     }
++    if target is .X86_64MacOs {
++        let build = file.build ?? fail invalid("missing Intel provider build version")
++        if build.platform != binfmt.PLATFORM_MACOS || build.minos != 0x000e_0000u32 {
++            fail invalid("Intel Program provider must target macOS 14.0")
++        }
++    }
+     for d in file.dylibs {
+         if d.cmd == binfmt.LC_REEXPORT_DYLIB {
+             fail invalid("development provider may not re-export another dylib")
+@@ -536,7 +566,7 @@ priv fn pin_provider_dir_for_dlopen(root: str) -> PinnedProviderDylib needs { st
+ /// one companion must not recompile the whole std cone. The semantic input
+ /// here is the exact rendered module, not the enclosing program's revision.
+ priv fn module_key(plan: RuntimePlan, ir: str) -> str {
+-    let key = std.hash.Blake3.derive_key("blood.dev.arm64.provider.object.v2")
++    let key = std.hash.Blake3.derive_key(if plan.target is .X86_64MacOs { "blood.dev.darwin-x64.provider.object.v1" } else { "blood.dev.arm64.provider.object.v2" })
+     hash_input(mut key, plan.toolchain)
+     hash_input(mut key, plan.clang)
+     hash_input(mut key, plan.flags)
+@@ -604,7 +634,7 @@ priv fn provider_modules(plan: RuntimePlan, cache: str, objs_dir: std.os.DirFd,
+ }
+ 
+ priv fn write_provider(plan: RuntimePlan, cache: str, root_dir: std.os.DirFd, dir: str, workers: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.dev.BackendFault } {
+-    let args = provision_flags()
++    let args = provision_flags(plan.target)
+     let list: str = ""
+     for sym in plan.exports { list.push("_$sym\n") }
+     let allow = "$dir/exports"
+@@ -624,12 +654,14 @@ priv fn write_provider(plan: RuntimePlan, cache: str, root_dir: std.os.DirFd, di
+         args.push(edge.clone())
+     }
+     for arg in plan.link_args { args.push(arg.clone()) }
++    // Preserve two-level strict linkage even when the package contributed native link flags.
++    if plan.target is .X86_64MacOs { args.push("-Wl,-undefined,error") }
+     let lib = "$dir/$DEV_DYLIB"
+     args.push("-o"); args.push(lib.clone())
+     let _ = provision_tool(plan.clang, move args)?
+     tighten_staged_regular(lib, 493u32)?
+     let bytes = std.sys.Fs.read_regular_bounded_nofollow(lib, JIT_SIZE) ?? fail io_fault("read $lib")
+-    verify_provider(bytes.view_of(), plan.exports)?
++    verify_provider(bytes.view_of(), plan.exports, plan.target)?
+     if plan.veneers.len() > 0 { std.sys.Fs.remove(edge) ?? fail io_fault("retire provider veneers") }
+     std.sys.Fs.remove(allow) ?? fail io_fault("remove runtime export list")
+     let digest = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+diff --git a/compiler/emit/dev/projection.blood b/compiler/emit/dev/projection.blood
+index 1975ce0..3ccf5e3 100644
+--- a/compiler/emit/dev/projection.blood
++++ b/compiler/emit/dev/projection.blood
+@@ -436,6 +436,7 @@ priv fn dev_lower_input_with(move raw_uin: compiler.UnitInput, owner: str, proce
+     if emit_arena_pre_adopt(uin.function) { uses += 2 }
+     if process { uses += 4 }
+     let sites = dev_sites(owner, uin.source)
++    sites.darwin_provider_edges = target is .Some(.X86_64MacOs)
+     let rows: Vec<compiler.EmitRow> = []
+     let (img, inlined_syms) = try {
+         dev_lower_program_deps(mut uin, move sites, mut rows, mut seen, leaf_owners)?
+diff --git a/compiler/llvm/llvm_unit_rt.blood b/compiler/llvm/llvm_unit_rt.blood
+index 3e76fdd..6df47c1 100644
+--- a/compiler/llvm/llvm_unit_rt.blood
++++ b/compiler/llvm/llvm_unit_rt.blood
+@@ -287,7 +287,7 @@ pub fn unit_rt_ir(rt: RtInput) -> str fails { BodyGap } { write_unit_runtime(rt,
+ /// (which turns a process trap into an export-boundary transfer).
+ pub fn dev_program_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+     let target = rt_input_target(rt)?
+-    if !(rt.mode is .Program && target is .Aarch64MacOs || rt.mode is .Resident && target is .X86_64Linux) {
++    if !(rt.mode is .Program && (target is .Aarch64MacOs || target is .X86_64MacOs) || rt.mode is .Resident && target is .X86_64Linux) {
+         fail BodyGap { reason: "unsupported development Program target" }
+     }
+     let image: CrashImage = if target is .X86_64Linux { .Resident } else { .Executable }
+@@ -807,3 +807,18 @@ priv fn push_blame_cstr_linkage(mut out: str, bsym: str, text: str, target: Llvm
+         out.push("$bsym = $linkage unnamed_addr constant [${text.len() + 1} x i8] c\"${llvm_bytes(text)}\\00\", align 1\n")
+     }
+ }
++
++/// Standalone Program-provider resource. Share the actual optional park implementations with
++/// ordinary LLVM lowering (including its 14.0-14.3 acquire/read + bounded sleep fallback).
++/// Direct code calls only these three typed exports; it never imports a 14.4-only API.
++pub fn intel_dev_park_ir() -> str {
++    let out: str = "declare i64 @dlsym(i64, ptr)\ndeclare i64 @dlerror()\ndeclare i32 @usleep(i32)\n"
++    out.push(INTEL_MACOS_PARK_WAIT_IR)
++    out.push(intel_macos_optional_wake_ir("@__blood_intel_macos_park_one", "os_sync_wake_by_address_any"))
++    out.push(intel_macos_optional_wake_ir("@__blood_intel_macos_park_all", "os_sync_wake_by_address_all"))
++    out.push("define i32 @blood_dev_park_wait(ptr %addr, i32 %expected) {\n  %r = tail call i32 @__blood_intel_macos_park_wait(ptr %addr, i32 %expected)\n  ret i32 %r\n}\n")
++    out.push("define i32 @blood_dev_park_wake_one(ptr %addr) {\n  %r = tail call i32 @__blood_intel_macos_park_one(ptr %addr)\n  ret i32 %r\n}\n")
++    out.push("define i32 @blood_dev_park_wake_all(ptr %addr) {\n  %r = tail call i32 @__blood_intel_macos_park_all(ptr %addr)\n  ret i32 %r\n}\n")
++    out.push("attributes #0 = { nounwind }\n")
++    out
++}

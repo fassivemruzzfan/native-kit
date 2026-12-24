@@ -44,4 +44,5 @@ python3 -B "$here/tests/dev-macho/test.py" "$src" "$st/blood"
 python3 -B "$here/tests/dev-selected-snapshot/test.py" "$src" "$st/blood"
 python3 -B "$here/tests/dev-macho-publisher/test.py" "$src" "$st/blood"
 python3 -B "$here/tests/dev-selected-module/test.py" "$src" "$st/blood"
+python3 -B "$here/tests/dev-program/test.py" --source "$src" --blood "$st/blood"
 printf 'PASS: extracted compiler release, std-store, upstream release payload and TOML test suite\n'

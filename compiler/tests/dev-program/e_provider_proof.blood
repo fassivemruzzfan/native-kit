@@ -1,0 +1,22 @@
+namespace blood.dev_arm64;
+pub fn e_program_modules() -> u8 {
+    let rt = compiler.RtInput { target: "x86_64-apple-macosx14.0", arena_capacity_bytes: 1048576, unchecked_bounds: false }
+    let src = blood.dev.RuntimeSource { rt, helpers: [], dependencies: [], bridges: [], edges: [blood.dev.UnitEdge { symbol: "_e_body", target: .Body(0u32) }] }
+    let plan = match try runtime_plan(move src, "clang", "intel-fixture") { .Ok(plan) => plan, .Err(_) => return 40u8 }
+    if !(plan.target is .X86_64MacOs) || !plan.exports.contains("blood_dev_cell_alloc") || !plan.exports.contains("blood_dev_rt_tls_address") || plan.modules.len() != 3u64 { return 41u8 }
+    provide { std.sys.SystemFs } {
+        if std.sys.Fs.exists("verify-provider.dylib") ?? false {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("verify-provider.dylib", 16777216u64) ?? return 45u8
+            if (try verify_provider(bytes.view_of(), plan.exports, .X86_64MacOs)).is_err() { return 46u8 }
+            if !(try verify_provider(bytes.view_of(), plan.exports, .Aarch64MacOs)).is_err() { return 47u8 }
+        }
+        for i in 0u64..plan.modules.len() {
+            if (try std.sys.Fs.write("provider-$i.ll", std.bytes.of_str(plan.modules[i]))).is_err() { return 42u8 }
+        }
+        if (try std.sys.Fs.write("provider-edges.o", plan.veneers)).is_err() { return 43u8 }
+        let symbols: str = ""
+        for name in plan.exports { symbols.push("_$name\n") }
+        if (try std.sys.Fs.write("provider.exports", std.bytes.of_str(symbols))).is_err() { return 44u8 }
+    }
+    0u8
+}

@@ -1,0 +1,182 @@
+namespace compiler;
+priv fn e_xt_inst(move op: BirOp) -> BirInst {
+    BirInst { ownership: Option<OwnershipOp>.None, origin: Option<u32>.None, op, body_start: 0, body_len: 0 }
+}
+
+priv fn e_xt_block(id: u32, move insts: Vec<BirInst>, move term: BirTerminator) -> BirBlock {
+    BirBlock { id, label: "", insts, term, loop_origin: Option<u32>.None }
+}
+
+priv fn e_xt_const(dst: u32, s: BirScalar, bits: u64) -> BirInst {
+    e_xt_inst(BirOp.Const { dst, value: BirLiteral.Scalar { scalar: s, bits } })
+}
+
+priv fn e_xt_load(dst: u32, slot: u32) -> BirInst {
+    e_xt_inst(BirOp.LoadPlace { dst, place: BirPlace { root: slot, projections: [] } })
+}
+
+priv fn e_xt_slot(id: u32, move name: str, ty: u32, kind: BirSlotKind) -> BirSlot {
+    BirSlot { id, name, ty, kind }
+}
+
+priv fn e_xt_fn(def: u32, move export: Option<str>, move params: Vec<BirParam>, return_type: u32, move slots: Vec<BirSlot>, move reg_types: Vec<u32>, move blocks: Vec<BirBlock>) -> BirFunction {
+    BirFunction {
+        def, always_inline: false, budget: Option<BirBudget>.None, overflow: Option<Overflow>.None,
+        params, return_type, slots, reg_types, blocks, uses_arena: false,
+        fails: Option<BirEnumDef>.None, wired: [], needs: [], call_caps: [], export_name: export,
+    }
+}
+
+priv fn e_xt_base() -> BirModule {
+    let m = empty_module()
+    m.types.push(BirTypeNode.Unit)
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    m.types.push(BirTypeNode.Bool)
+    m
+}
+
+priv fn e_xt_bin(dst: u32, ty: u32, op: BirBinOp, lhs: u32, rhs: u32) -> BirInst {
+    e_xt_inst(BirOp.Binary { dst, operand_ty: ty, op, lhs, rhs })
+}
+
+fn e_xt_res(move insts: Vec<BirInst>, value: u32) -> BirBlock {
+    e_xt_block(0, move insts, .Return { value, origin: .None })
+}
+
+fn e_xt_counts(f: BirFunction) -> FnOwnership {
+    let rows = BlockOwnership { dead_on_entry: [], entry: [], insts: [] }
+    for _ in f.blocks[0].insts {
+        rows.insts.push(InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] })
+    }
+    let c = FnOwnership { regs: [], slots: [], blocks: [rows] }
+    for _ in f.reg_types { c.regs.push(RcFlags { borrowed: false, needs_zero: false }) }
+    c
+}
+
+priv fn e_nt_counts(f: BirFunction) -> FnOwnership {
+    let own = e_xt_counts(f)
+    for i in 0..f.slots.len() {
+        let is_param = !(f.slots[i].kind is .Local | .Temp)
+        own.slots.push(RcFlags { borrowed: is_param, needs_zero: false })
+        own.blocks[0].entry.push(if is_param { SlotState.Init } else { SlotState.Uninit })
+    }
+    own
+}
+
+priv fn e_nt_construct_rec_module() -> BirModule {
+    let tree_variants: Vec<BirVariantDef> = [
+        BirVariantDef { name: "Leaf", fields: [BirField { name: "v", ty: 1 }], field_ranges: [.None] },
+        BirVariantDef {
+            name: "Node",
+            fields: [BirField { name: "v", ty: 1 }, BirField { name: "next", ty: 3 }],
+            field_ranges: [.None, .None],
+        },
+    ]
+    let base = e_xt_base()
+    base.refs.push(.Layout { id: LayoutHash { a: 10, b: 0, c: 0, d: 0 } })
+    base.types.push(.Enum { def: 0 })
+    base.enums.push(BirEnumDef { def: 0, group: [], variants: tree_variants })
+    base.enum_order.push(0)
+    let f = e_xt_fn(0, .None, [], 1, [], [1, 3, 3, 1], [e_xt_res([
+        e_xt_const(0, .U64, 7),
+        e_xt_inst(.MakeEnum { dst: 1, enum_hash: 0, variant_idx: 0, fields: [0] }),
+        e_xt_inst(.ConstructRec { dst: 2, enum_hash: 0, variant_idx: 1, fields: [0, 1] }),
+        e_xt_const(3, .U64, 0),
+    ], 3)])
+    f.counted = .Some(e_nt_counts(f))
+    base.functions.push(BirFunctionEntry { def: 0, function: f })
+    base
+}
+
+priv fn e_module() -> BirModule {
+    let m = e_xt_base()
+    let u = BirParam { name: "x", slot: 0, ty: 1, convention: .Read }
+    let v = BirParam { name: "y", slot: 1, ty: 1, convention: .Read }
+    let f = e_xt_fn(0, .None, [u, v], 1,
+        [e_xt_slot(0,"x",1,.ParamValue),e_xt_slot(1,"y",1,.ParamValue)], [1,1,1,1], [e_xt_res([
+        e_xt_load(0,0), e_xt_load(1,1), e_xt_bin(2,1,.IntDivChecked,0,1), e_xt_bin(3,1,.IntAddChecked,2,1)
+    ],3)])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let site = e_xt_fn(1, .None, [], 1, [], [1], [e_xt_res([e_xt_inst(.SiteHere { dst: 0 })],0)])
+    m.functions.push(BirFunctionEntry { def: 1, function: site })
+    m.types.push(.Scalar(.I32))
+    let unwind = e_xt_fn(2, .None, [], 3, [], [3], [e_xt_res([e_xt_inst(.UnwindBegin { dst: 0 }),e_xt_inst(.UnwindEnd { prev: 0 })],0)])
+    m.functions.push(BirFunctionEntry { def: 2, function: unwind })
+    let blame = e_xt_fn(3,.None,[],1,[],[],[e_xt_block(0,[],.Trap { kind: .EnsuresViolation, origin: .Some(3u32) })])
+    m.functions.push(BirFunctionEntry { def: 3, function: blame })
+    m
+}
+// A no-argument, zero-element array slice must point to the actual aligned runtime
+// sentinel (never executable veneer bytes), including through a private GOT data import.
+priv fn e_empty_module() -> BirModule {
+    let m = e_xt_base()
+    m.types.push(.Array { elem: 1u32, len: 0u32 }); m.types.push(.Slice { elem: 1u32 })
+    let place = BirPlace { root: 0u32, projections: [] }
+    let insts: Vec<BirInst> = [e_xt_const(0,.U64,0u64),
+       e_xt_inst(.BufSlice { dst: 1u32, elem_ty: 1u32, place, start: 0u32, end: 0u32, writable: false, bounds: .Proved }),
+       e_xt_inst(.RtSlicePtr { dst: 2u32, src: 1u32 })]
+    let f = e_xt_fn(0,.None,[],1u32,[e_xt_slot(0,"empty",3,.Local)],[1,4,1],[e_xt_res(move insts,2u32)])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    m
+}
+
+// Calls the actual compiler-derived ownership glue for Shared<u64>. Do not substitute
+// hand-written retain/drop logic: the independently built companion provides both symbols.
+priv fn e_glue_module(sym: str) -> BirModule {
+    let m = e_xt_base()
+    let sig = CSignature { symbol: sym.clone(), kind: .Plain, params: [.Int { scalar: .U64 }], ret: .Void, errno: false, variadic_from: .None, callbacks: [] }
+    let code: Vec<BirInst> = [e_xt_load(0,0), e_xt_inst(.CCall { dst: 1, errno: .None, sig, args: [.ByValue { reg: 0, convention: .Read }] }), e_xt_const(2,.U64,0)]
+    let f=e_xt_fn(0,.None,[BirParam { name: "p", slot: 0, ty: 1, convention: .Read }],1,[e_xt_slot(0,"p",1,.ParamValue)],[1,0,1],[e_xt_res(move code,2)])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    m
+}
+
+priv fn e_glue() -> (str,str) fails { BodyGap } {
+    let m = e_xt_base(); m.types.push(.RuntimeCell { elem: 1u32, kind: .Shared })
+    let memo = unit_emit_memo_for(m, .X86_64MacOs, empty_emit_syms(""))
+    let tags = unit_glue_tags_in(m,memo,[3u32])?
+    let seen=Set.new<str>()
+    let defs=emit_layout_glue_group(m,mut memo,[3u32],tags,[],[],.X86_64MacOs,mut seen)?
+    let ir: str="declare void @free(ptr)\n"
+    for d in defs {
+        let w=d.clone()
+        // Same linkage promotion as the real cross-shard glue assembler.
+        w.linkage=IrGlueLinkage.WeakOdr
+        push_ir_glue_def(mut ir,w)
+    }
+    (tags[0].clone(),ir)
+}
+
+priv fn e_park_module() -> BirModule {
+    let m=e_xt_base()
+    m.types.push(.Scalar(.U32))
+    let code: Vec<BirInst> = [e_xt_load(0,0),e_xt_const(1,.U32,3),e_xt_inst(.Park { op: .Wait, addr: 0u32, expected: .Some(1u32) }),
+        e_xt_inst(.Park { op: .WakeOne, addr: 0u32, expected: .None }),e_xt_inst(.Park { op: .WakeAll, addr: 0u32, expected: .None }),e_xt_const(2,.U64,0)]
+    let f=e_xt_fn(0,.None,[BirParam { name:"p",slot:0,ty:1,convention:.Read }],1,[e_xt_slot(0,"p",1,.ParamValue)],[1,3,1],[e_xt_res(move code,2)])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    m
+}
+pub fn e_sources() -> u8 {
+    let m = e_module()
+    let (tag, glue) = match try e_glue() { .Ok(x) => x, .Err(_) => return 55u8 }
+    provide { std.sys.SystemFs } { if (try std.sys.Fs.write("typed.ll", std.bytes.of_str(glue))).is_err() { return 56u8 } }
+    for i in 0u32..9u32 {
+        let names: Vec<str> = ["e_math","e_site","e_unwind","e_blame","e_heap","e_empty","e_retain","e_drop","e_park"]
+        let mod0 = match i {
+            4 => e_nt_construct_rec_module()
+            5 => e_empty_module()
+            6 => e_glue_module("__blood_retain_$tag")
+            7 => e_glue_module("__blood_drop_$tag")
+            8 => e_park_module()
+            _ => m.clone()
+        }
+        let def = if i >= 4u32 { 0u32 } else { i }
+        let sym = names[i.to_u64()].clone()
+        let sites = NativeProgram { owner: sym.clone(), fallback: "provider.blood:38", darwin_provider_edges: i == 8u32 }
+        let result = try lower_dev_x64(move mod0, def, [AsmSymbol { def, symbol: sym.clone() }], move sites, .X86_64MacOs)
+        let img = match result { .Ok(img) => img, .Err(_) => return 1u8 + i.to_u8() }
+        let bytes = match try macho64_object_bytes(img) { .Ok(bs) => bs, .Err(_) => return 15u8 }
+        provide { std.sys.SystemFs } { if (try std.sys.Fs.write("$sym.o", bytes)).is_err() { return 16u8 } }
+    }
+    blood.dev_arm64.e_program_modules()
+}
