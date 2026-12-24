@@ -1,0 +1,213 @@
+diff --git a/compiler/dev/selected_module.blood b/compiler/dev/selected_module.blood
+new file mode 100644
+index 0000000..e2aa6da
+--- /dev/null
++++ b/compiler/dev/selected_module.blood
+@@ -0,0 +1,207 @@
++/// An OS-loaded signed Intel test module. Only a separately spawned, authenticated,
++/// single-threaded supervisor opens it. No user cases execute during installation;
++/// each case starts in its own child. This is resident dyld execution, not a JIT.
++namespace blood.dev;
++
++const SELECTED_ENTRY: str = "blood_dev_selected_main"
++pub const INTEL_MODULE_WORKER_FLAG: str = "--internal-intel-selected-module"
++pub const INTEL_MODULE_RUNNER: str = "dyld-resident"
++
++/// Require one plain, locally-defined address inside the text section. A valid
++/// export *name* alone may denote a resolver or re-export, which must never run
++/// in this supervisor via dlsym. Single-export tries can divide the name over
++/// multiple nonempty edges; each traversal consumes a piece of the expected name.
++priv fn selected_plain_export(bytes: [u8], f: binfmt.Mach64File, text: binfmt.Segment64, code: binfmt.Section64) -> bool {
++    let range = f.export_trie ?? return false
++    let at = range.0.to_u64()
++    let size = range.1.to_u64()
++    if size == 0 || at > bytes.len() || size > bytes.len() - at || text.vmaddr > code.addr { return false }
++    let t = bytes[at..at+size]
++    let want: str = "_blood_dev_selected_main"
++    let used: u64 = 0
++    let cur = binfmt.SpanCursor.new(t)
++    loop {
++        let n = binfmt.read_uleb128(mut cur) ?? return false
++        if n > 0 {
++            if used != want.len || n > cur.remaining() { return false }
++            let stop = cur.offset() + n
++            let flags = binfmt.read_uleb128(mut cur) ?? return false
++            let value = binfmt.read_uleb128(mut cur) ?? return false
++            if flags != 0 || cur.offset() != stop || cur.read_u8() != .Some(0u8) { return false }
++            let lo = code.addr - text.vmaddr
++            return value >= lo && value - lo < code.size
++        }
++        if cur.read_u8() != .Some(1u8) || used >= want.len { return false }
++        let edge = cur.read_cstr(want.len - used + 1) ?? return false
++        if edge.len == 0 || edge.len > want.len - used || edge != want[used..used+edge.len] { return false }
++        used += edge.len
++        let child = binfmt.read_uleb128(mut cur) ?? return false
++        if !cur.seek(child) { return false }
++    }
++}
++
++/// This first contract takes direct-linked, self-contained test modules. Do not
++/// search arbitrary libraries or run module constructors in the supervisor.
++pub fn intel_module_preflight(b: [u8], expected: str) -> Result<(), str> {
++    if b.len() < 32 || b.len() > INTEL_SNAPSHOT_LIMIT || expected.len != 64 || std.enc.hex_32(std.hash.blake3(b)) != expected {
++        return .Err("invalid selected module receipt")
++    }
++    if !(binfmt.mach_magic(b) is .Thin64) { return .Err("expected a thin selected module") }
++    let f = binfmt.parse_macho64(b) ?? return .Err("invalid selected module")
++    if f.header.cputype != binfmt.CPU_TYPE_X86_64 || (f.header.cpusubtype & 0x7fff_ffffu32) != 3u32
++        || f.header.filetype != binfmt.MH_DYLIB || f.entryoff.is_some() || (f.header.flags & 0x180u32) != 0x80u32 {
++        return .Err("expected a two-level Intel Mach-O test dylib")
++    }
++    let v = f.build ?? return .Err("missing selected module deployment")
++    if v.platform != binfmt.PLATFORM_MACOS || v.minos != 0x000e_0000 { return .Err("selected module requires macOS 14.0 deployment") }
++    let t = binfmt.segment_by_name(f, "__TEXT") ?? return .Err("missing selected module text")
++    let code = binfmt.section_by_name(f, "__TEXT", "__text") ?? return .Err("missing selected module code")
++    if t.fileoff != 0 || t.initprot != 5 || t.filesize > b.len() || code.offset.to_u64() >= t.filesize
++        || code.size == 0 || code.size > t.filesize - code.offset.to_u64() { return .Err("invalid selected module code") }
++    for s in f.segments {
++        if (s.maxprot & 6u32) == 6u32 || (s.initprot & 6u32) == 6u32 { return .Err("writable executable selected module") }
++    }
++    for s in f.sections {
++        let kind = s.flags & 255u32
++        let name = s.name()
++        // S_MOD_INIT_FUNC_POINTERS, S_MOD_TERM_FUNC_POINTERS,
++        // S_THREAD_LOCAL_INIT_FUNCTION_POINTERS, S_INIT_FUNC_OFFSETS.
++        if kind == 9u32 || kind == 10u32 || kind == 0x15u32 || kind == 0x16u32 || name.starts_with("__objc_")
++            || name == "__interpose" || name == "__mod_init_func" || name == "__mod_term_func" {
++            return .Err("selected module has load-time callbacks")
++        }
++    }
++    let deps = false
++    let id = false
++    for d in f.dylibs {
++        let n = binfmt.dylib_name(f, d)
++        if d.cmd == binfmt.LC_ID_DYLIB && !id && n == "@rpath/libblood-selected.dylib" { id = true }
++        else if d.cmd == binfmt.LC_LOAD_DYLIB && !deps && n == "/usr/lib/libSystem.B.dylib" { deps = true }
++        else { return .Err("unexpected selected module dependency") }
++    }
++    if !id || !deps { return .Err("selected module is not self-contained") }
++    let cmds = binfmt.load_commands(f) ?? return .Err("invalid selected module commands")
++    let cur = cmds.cursor()
++    while !cur.done() {
++        let c = cur.next(b) ?? return .Err("invalid selected module command")
++        // Restrict to ordinary SDK/linker metadata (reject LC_ROUTINES[_64], dyld
++        // environment and search paths, old prebinding commands, and new unknowns).
++        match c.cmd {
++            0x19u32 | 0x0du32 | 0x0cu32 | 2u32 | 0x0bu32 | 0x1bu32 | 0x32u32 | 0x1du32
++            | 0x26u32 | 0x29u32 | 0x2au32 | 0x8000_0022u32 | 0x8000_0033u32 | 0x8000_0034u32 => (),
++            _ => return .Err("unsupported selected module load command"),
++        }
++    }
++    if !cur.exhausted() { return .Err("invalid selected module commands") }
++    let expected_names: Vec<str> = ["_blood_dev_selected_main"]
++    if !selected_plain_export(b, f, t, code) || binfmt.defined_external_symbols(b, f) != .Some(expected_names.clone()) || binfmt.dyld_exported_symbols(b, f) != .Some(expected_names) {
++        return .Err("selected module entry/export mismatch")
++    }
++    let sig = binfmt.verify_adhoc(b) ?? return .Err("invalid selected module signature")
++    if sig.dataoff > b.len() || sig.datasize != b.len() - sig.dataoff { return .Err("trailing selected module bytes") }
++    .Ok(())
++}
++
++@derive(Copy)
++@repr(C)
++priv struct SelectedDlInfo { priv path: u64 = 0, priv base: u64 = 0, priv symbol: u64 = 0, priv address: u64 = 0 }
++
++@target(os: "macos")
++priv extern service SelectedDlSys {
++    fn info(address: u64, mut value: SelectedDlInfo) -> i32 = "dladdr";
++}
++
++pub struct IntelSelectedModule {
++    priv handle: u64
++    priv entry: u64
++    priv owner: u32
++    priv dir: str
++}
++
++/// Use only in the dedicated supervisor after authenticating its parent socket.
++pub fn open_intel_selected_module(path: str, digest: str, client_fd: i32)
++    -> IntelSelectedModule needs { std.os.Libc, std.sys.Fs } fails { Fallback } {
++    if !intel_selected_host() { fail Fallback { reason: "resident signed module requires Darwin x86_64" } }
++    if client_fd < 3 || same_uid_peer(client_fd).is_none() || !single_threaded() {
++        fail Fallback { reason: "resident signed module needs an authenticated single-threaded worker" }
++    }
++    provide { std.sys.SystemEnv } {
++        if std.sys.Env.arg(0) != .Some(INTEL_MODULE_WORKER_FLAG) { fail Fallback { reason: "not a selected module worker" } }
++        for e in std.sys.Env.vars_bytes() {
++            let k = std.bytes.to_str(e.key.view_of()) ?? fail Fallback { reason: "invalid worker environment" }
++            if k.starts_with("DYLD_") || k == "LD_LIBRARY_PATH" { fail Fallback { reason: "worker overrides dyld" } }
++        }
++    }
++    if !path.starts_with("/") || path.contains("\0") { fail Fallback { reason: "invalid selected module path" } }
++    let data = std.sys.Fs.read_regular_bounded_nofollow(path, INTEL_SNAPSHOT_LIMIT) ?? fail Fallback { reason: "cannot read selected module" }
++    match intel_module_preflight(data.view_of(), digest) { .Ok(_) => (), .Err(why) => fail Fallback { reason: why } }
++    let dir = std.os.temp_dir("/tmp", "blood-intel-module") ?? fail Fallback { reason: "cannot create selected module directory" }
++    errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
++    // The unique absolute path keeps old signed revisions out of the dlopen cache.
++    let tmp = "$dir/module.dylib"
++    let fd = std.sys.Fs.open(tmp, .CreateNew) ?? fail Fallback { reason: "cannot create selected module copy" }
++    let ok = (try std.sys.Fs.write_all(fd, data.view_of())).is_ok() && (try std.os.fchmod(fd.borrow().raw_fd(), 0o400u32)).is_ok()
++    let closed = (try std.sys.Fs.close(move fd)).is_ok()
++    if !ok || !closed { fail Fallback { reason: "cannot freeze selected module" } }
++    let frozen = std.sys.Fs.resolve(tmp) ?? fail Fallback { reason: "cannot resolve selected module" }
++    // RTLD_FIRST prevents symbol lookup outside the actual module. The following
++    // dladdr check also refuses an unexpectedly coalesced install name/path.
++    let h = posix_dlopen(frozen, MAC_RTLD_NOW_LOCAL | 0x100i32)
++    if h == 0 { fail Fallback { reason: "dyld refused selected module" } }
++    errdefer { let _ = posix_dlclose(h) }
++    let entry = posix_dlsym(h, SELECTED_ENTRY)
++    if entry == 0 { fail Fallback { reason: "missing selected module entry" } }
++    let info = SelectedDlInfo {}
++    let got = if std.os.target_os() == 1u8 { provide { SelectedDlSys } { SelectedDlSys.info(entry, mut info) } } else { 0i32 }
++    if got == 0 || info.path == 0 || info.base == 0 || info.address != entry { fail Fallback { reason: "selected entry owner mismatch" } }
++    let actual = std.rt.ffi_cstr_to_str(info.path) ?? fail Fallback { reason: "invalid selected owner path" }
++    let actual_file = std.sys.Fs.resolve(actual) ?? fail Fallback { reason: "cannot resolve selected symbol owner" }
++    if actual_file != frozen || !single_threaded() { fail Fallback { reason: "selected module not owned by worker" } }
++    IntelSelectedModule { handle: h, entry, dir, owner: std.os.current_pid() }
++}
++
++pub fn close_intel_selected_module(move module: IntelSelectedModule) needs { std.sys.Fs } {
++    if !intel_selected_host() || module.owner != std.os.current_pid() { return }
++    let _ = posix_dlclose(module.handle)
++    let _ = try std.sys.Fs.remove_tree(module.dir)
++}
++
++pub enum IntelResidentRun { Declined(str), Failed(str), Ran(WorkerReply) }
++
++/// Commit semantics mirror the upstream fork supervisor. The caller handles READY and
++/// commit transport; no case runs until committed is true. The same active module can
++/// serve several committed windows; child globals and signals never leak to the next case.
++pub fn run_intel_resident_cases(module: IntelSelectedModule, cmds: Vec<std.sys.Command>, width: u64, client_fd: i32, isolated: bool, require_jit: bool, committed: bool)
++    -> IntelResidentRun needs { std.os.Libc, std.sys.Fs } {
++    let reason = selected_window_refusal(module,cmds,width,client_fd,isolated,require_jit)
++    if reason is .Some(why) {
++        if committed { return .Failed(why) }
++        return .Declined(why)
++    }
++    if !committed { return .Declined("resident case window was not committed") }
++    // A disconnected client/partial capture can occur after its child entry ran.
++    // Failed is intentionally separate from pre-submission Declined, never retry.
++    let batch = match (try run_prepared_cases_capped(module.entry, cmds, width, .None, client_fd, client_fd, std.sys.MAX_CAPTURE_BYTES)) {
++        .Ok(r) => r,
++        .Err(e) => return .Failed(e.reason),
++    }
++    if batch.results.len() != cmds.len() { return .Failed("incomplete resident case window") }
++    .Ran(batch)
++}
++
++/// Pure refusal before the request boundary; no submitted request is ever allowed to
++/// become a Declined merely because its environment or borrowed channel changed.
++pub fn selected_window_refusal(module: IntelSelectedModule, cmds: Vec<std.sys.Command>, width: u64, client_fd: i32, isolated: bool, require_jit: bool)
++    -> Option<str> needs { std.os.Libc, std.sys.Fs } {
++    if require_jit { return .Some("resident dyld is not a JIT") }
++    if !isolated { return .Some("resident dyld cannot run a host or FFI case") }
++    if !intel_selected_host() || module.owner != std.os.current_pid() || module.handle == 0 || module.entry == 0 || !single_threaded() {
++        return .Some("invalid resident worker")
++    }
++    if client_fd < 3 || same_uid_peer(client_fd).is_none() { return .Some("unauthenticated resident worker") }
++    if width == 0 || width > 64 || cmds.len() == 0 || cmds.len() > 256 { return .Some("invalid resident case window") }
++    for cmd in cmds {
++        if cmd.env.is_none() || !cmd.cwd.starts_with("/") { return .Some("resident case inherits host state") }
++    }
++    .None
++}

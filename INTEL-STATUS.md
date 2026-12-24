@@ -22,7 +22,7 @@ on genuine x86_64 macOS 14.0+.
 ## Real runtime gates
 
 - **Native standalone media passed** on genuine Intel macOS 26.7.3 (Apple Clang 21): [Actions receipt](https://github.com/fassivemruzzfan/native-kit/actions/runs/51618110002/job/159546847146). The native retry and enforced software H.264 and HEVC test outputs passed independent FFmpeg decoding and frame-content checks. This does not certify hardware encoders, Sonoma 14.0, or the full SDK.
-- **Hosted full-source Linux bootstrap passed** on an earlier port snapshot, including a 279-shard Intel cross-IR export: [Actions receipt](https://github.com/fassivemruzzfan/native-kit/actions/runs/51611109626/job/159523310330). Native Intel compiler acceptance remains independent.
+- **Hosted full-source Linux bootstrap passed** on an earlier port snapshot, including a 279-shard Intel cross-IR export: [Actions receipt](https://github.com/fassivemruzzfan/native-kit/actions/runs/51611109626/job/159523310330). Native Intel compiler acceptance remains independent. The earlier native link failed with an external function-name subtraction relocation and inline assembly error ([sanitized exact diagnostic](https://github.com/fassivemruzzfan/native-kit/actions/runs/51620823655/job/159555934094)), the same failure reproduced and corrected by patch 0006. A whole updated native compiler run is still required.
 - Full compiler/SDK Actions run: [workflow history](https://github.com/fassivemruzzfan/native-kit/actions/workflows/intel.yml).
 - Standalone native AVFoundation fallback: [workflow history](https://github.com/fassivemruzzfan/native-kit/actions/workflows/media-intel.yml).
 - Only a green native compiler and SDK run supports an Intel macOS 15 execution claim. Actual

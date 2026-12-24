@@ -1,0 +1,97 @@
+/// Exercise assembler dispatch, real C and Blood boundaries and actual Mach-O
+/// serialization independently from public --dev backend eligibility.
+namespace compiler
+priv fn dxb_inst(move op: BirOp) -> BirInst {
+    BirInst { ownership: Option<OwnershipOp>.None, origin: Option<u32>.None, op, body_start: 0, body_len: 0 }
+}
+
+priv fn dxb_block(id: u32, move insts: Vec<BirInst>, move term: BirTerminator) -> BirBlock {
+    BirBlock { id, label: "", insts, term, loop_origin: Option<u32>.None }
+}
+
+priv fn dxb_const(dst: u32, s: BirScalar, bits: u64) -> BirInst {
+    dxb_inst(BirOp.Const { dst, value: BirLiteral.Scalar { scalar: s, bits } })
+}
+
+priv fn dxb_load(dst: u32, slot: u32) -> BirInst {
+    dxb_inst(BirOp.LoadPlace { dst, place: BirPlace { root: slot, projections: [] } })
+}
+
+priv fn dxb_store(slot: u32, src: u32) -> BirInst {
+    dxb_inst(BirOp.StorePlace { place: BirPlace { root: slot, projections: [] }, src })
+}
+
+priv fn dxb_bin(dst: u32, ty: u32, op: BirBinOp, lhs: u32, rhs: u32) -> BirInst {
+    dxb_inst(BirOp.Binary { dst, operand_ty: ty, op, lhs, rhs })
+}
+
+priv fn dxb_call(dst: u32, callee: u32, arg: u32) -> BirInst {
+    dxb_inst(BirOp.Call { dst, callee, args: [BirCallArg.ByValue { reg: arg, convention: ParamConvention.Read }] })
+}
+
+priv fn dxb_slot(id: u32, move name: str, ty: u32, kind: BirSlotKind) -> BirSlot {
+    BirSlot { id, name, ty, kind }
+}
+
+priv fn dxb_fn(def: u32, move export: Option<str>, move params: Vec<BirParam>, return_type: u32, move slots: Vec<BirSlot>, move reg_types: Vec<u32>, move blocks: Vec<BirBlock>) -> BirFunction {
+    BirFunction {
+        def, always_inline: false, budget: Option<BirBudget>.None, overflow: Option<Overflow>.None,
+        params, return_type, slots, reg_types, blocks, uses_arena: false,
+        fails: Option<BirEnumDef>.None, wired: [], needs: [], call_caps: [], export_name: export,
+    }
+}
+
+priv fn dxb_base() -> BirModule {
+    let m = empty_module()
+    m.types.push(BirTypeNode.Unit)
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    m.types.push(BirTypeNode.Bool)
+    m
+}
+
+
+
+priv fn dxb_module() -> BirModule {
+    let m = dxb_base()
+    // A distinct unit, seven integers: the seventh exceeds the six SysV GPRs.
+    let args: Vec<BirCallArg> = []
+    let ops: Vec<BirInst> = []
+    let types: Vec<u32> = []
+    let params: Vec<CParam> = []
+    for i in 0u32..7u32 {
+        ops.push(dxb_const(i, .U64, i.to_u64() + 1))
+        args.push(.ByValue { reg: i, convention: .Read })
+        types.push(1)
+        params.push(.Int { scalar: .U64 })
+    }
+    let sig = CSignature { symbol: "_cold_provider", kind: .Plain, params, ret: .Int { scalar: .U64 }, errno: false, variadic_from: .None, callbacks: [] }
+    ops.push(dxb_inst(.CCall { dst: 7, errno: .None, sig, args }))
+    types.push(1)
+    ops.push(dxb_call(8, 1, 7))
+    types.push(1)
+    let caller = dxb_fn(0, .None, [], 1, [], move types, [dxb_block(0, move ops, .Return { value: 8, origin: .None })])
+    m.functions.push(BirFunctionEntry { def: 0, function: caller })
+    let callee = dxb_fn(1, .None, [BirParam { name: "x", slot: 0, ty: 1, convention: .Read }], 1,
+        [dxb_slot(0, "x", 1, .ParamValue)], [1], [dxb_block(0, [dxb_load(0, 0)], .Return { value: 0, origin: .None })])
+    m.functions.push(BirFunctionEntry { def: 1, function: callee })
+    m
+}
+
+priv fn dxb_image(def: u32, on: LlvmTarget) -> ObjImage fails { NativeGap } {
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "cold_entry" }, AsmSymbol { def: 1, symbol: "blood$$cold_callee" }]
+    lower_dev_x64(dxb_module(), def, move syms, NativeProgram { owner: "cold" }, on)?
+}
+
+
+pub fn cold_fixture_main() -> u8 {
+    let img = match try dxb_image(0, .X86_64MacOs) { .Ok(img) => img, .Err(_) => return 11 }
+    if img.symbols[0].name != "_cold_entry" || img.relocs.len() != 2 || img.relocs[0].symbol != "__cold_provider" || img.relocs[1].symbol != "_blood$$cold_callee" { return 12 }
+    let callee = match try dxb_image(1, .X86_64MacOs) { .Ok(img) => img, .Err(_) => return 13 }
+    let obj0 = match try macho64_object_bytes(img) { .Ok(bytes) => bytes, .Err(_) => return 14 }
+    let obj1 = match try macho64_object_bytes(callee) { .Ok(bytes) => bytes, .Err(_) => return 15 }
+    provide { std.sys.SystemFs } {
+        if (try std.sys.Fs.write("cold-entry.o", obj0)) is .Err { return 16 }
+        if (try std.sys.Fs.write("cold-callee.o", obj1)) is .Err { return 17 }
+    }
+    0
+}

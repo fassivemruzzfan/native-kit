@@ -201,6 +201,9 @@ case "$1" in
         # Target-specific compiler and runtime regressions on this native Intel process.
         # Use individual filters so a stale or absent case cannot pass as an empty selection.
         for spec in \
+            "compiler/asm/darwin_x64_cold_tests.blood|Intel Darwin direct cold units emit" \
+            "compiler/asm/darwin_x64_cold_tests.blood|Intel Darwin FFI address relocations" \
+            "compiler/asm/darwin_x64_cold_tests.blood|Intel Darwin cold object links and runs" \
             "compiler/comptime/wx_tests.blood|Darwin native comptime selects" \
             "compiler/comptime/wire_tests.blood|tagged cell frees its owned fields once and retry fails closed NullPointer" \
             "compiler/comptime/worker_tests.blood|worker one-shot mode" \

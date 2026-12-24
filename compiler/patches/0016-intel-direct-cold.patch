@@ -1,0 +1,439 @@
+diff --git a/compiler/asm/darwin_x64_cold_tests.blood b/compiler/asm/darwin_x64_cold_tests.blood
+new file mode 100644
+index 0000000..89feff8
+--- /dev/null
++++ b/compiler/asm/darwin_x64_cold_tests.blood
+@@ -0,0 +1,98 @@
++/// Exercise assembler dispatch, real C and Blood boundaries and actual Mach-O
++/// serialization independently from public --dev backend eligibility.
++namespace compiler
++
++priv fn dxc_module() -> BirModule {
++    let m = xt_base()
++    // A distinct unit, seven integers: the seventh exceeds the six SysV GPRs.
++    let args: Vec<BirCallArg> = []
++    let ops: Vec<BirInst> = []
++    let types: Vec<u32> = []
++    let params: Vec<CParam> = []
++    for i in 0u32..7u32 {
++        ops.push(xt_const(i, .U64, i.to_u64() + 1))
++        args.push(.ByValue { reg: i, convention: .Read })
++        types.push(1)
++        params.push(.Int { scalar: .U64 })
++    }
++    let sig = CSignature { symbol: "_cold_provider", kind: .Plain, params, ret: .Int { scalar: .U64 }, errno: false, variadic_from: .None, callbacks: [] }
++    ops.push(xt_inst(.CCall { dst: 7, errno: .None, sig, args }))
++    types.push(1)
++    ops.push(xt_call(8, 1, 7))
++    types.push(1)
++    let caller = xt_fn(0, .None, [], 1, [], move types, [xt_block(0, move ops, .Return { value: 8, origin: .None })])
++    m.functions.push(BirFunctionEntry { def: 0, function: caller })
++    let callee = xt_fn(1, .None, [BirParam { name: "x", slot: 0, ty: 1, convention: .Read }], 1,
++        [xt_slot(0, "x", 1, .ParamValue)], [1], [xt_block(0, [xt_load(0, 0)], .Return { value: 0, origin: .None })])
++    m.functions.push(BirFunctionEntry { def: 1, function: callee })
++    m
++}
++
++priv fn dxc_image(def: u32, on: LlvmTarget) -> ObjImage fails { NativeGap } {
++    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "cold_entry" }, AsmSymbol { def: 1, symbol: "blood$$cold_callee" }]
++    lower_dev_x64(dxc_module(), def, move syms, NativeProgram { owner: "cold" }, on)?
++}
++
++test "Intel Darwin direct cold units emit x86 code, true Mach-O C names and SysV stack arguments" {
++    let img = dxc_image(0, .X86_64MacOs)?
++    assert img.target is .X86_64
++    assert img.symbols[0].name == "_cold_entry"
++    assert img.relocs.len() == 2
++    assert img.relocs[0].symbol == "__cold_provider" && img.relocs[0].kind is .GotPcRel
++    assert img.relocs[1].symbol == "_blood$$cold_callee" && img.relocs[1].kind is .GotPcRel
++    let obj = macho64_object_bytes(img)?
++    assert std.bytes.load_u32_le(obj, 0) == 0xfeed_facfu32
++    assert std.bytes.load_u32_le(obj, 4) == 0x0100_0007u32
++    let c = dxc_image(1, .X86_64MacOs)?
++    assert c.symbols[0].name == "_blood$$cold_callee"
++    let linux = dxc_image(0, .X86_64Linux)?
++    assert linux.symbols[0].name == "cold_entry"
++    assert linux.relocs[0].symbol == "C:_cold_provider" && linux.relocs[1].symbol == "blood$$cold_callee"
++    assert (try dxc_image(0, .X86_64Windows)) is .Err(.Target(.SysVX64Only))
++    let sig = NativeSig { on: .X86_64MacOs, ret: NativeShape {} }
++    for i in 0u64..6u64 { assert sig.lane(false, 8) is .Gp(j) && j == i }
++    assert sig.lane(false, 8) is .Stack(0)
++    for _ in 0u64..8u64 { let _ = sig.lane(true, 8) }
++    assert sig.lane(true, 16) is .Stack(16)
++    assert x64_c_name(.X86_64MacOs, true, "stat") == "stat$$INODE64"
++    assert x64_c_name(.X86_64MacOs, true, "select") == "select$$1050"
++    assert x64_c_name(.X86_64MacOs, true, "select$$1050") == "select$$1050"
++}
++
++priv fn dxc_address(move name: str, on: LlvmTarget) -> ObjImage fails { NativeGap } {
++    let m = xt_base()
++    let sig = CSignature { symbol: name, kind: .Address, params: [], ret: .Int { scalar: .U64 }, errno: false, variadic_from: .None, callbacks: [] }
++    let f = xt_fn(0, .None, [], 1, [], [1], [xt_block(0, [xt_inst(.CCall { dst: 0, errno: .None, sig, args: [] })], .Return { value: 0, origin: .None })])
++    m.functions.push(BirFunctionEntry { def: 0, function: f })
++    lower_dev_x64(move m, 0, [AsmSymbol { def: 0, symbol: "address" }], NativeProgram { owner: "address" }, on)?
++}
++
++test "Intel Darwin FFI address relocations select SDK aliases and preserve leading underscores" {
++    for pair in [("stat", "_stat$$INODE64"), ("select", "_select$$1050"), ("fstat$$INODE64", "_fstat$$INODE64"), ("_NSGetEnviron", "__NSGetEnviron")] {
++        let img = dxc_address(pair.0.clone(), .X86_64MacOs)?
++        assert img.relocs.len() == 1 && img.relocs[0].symbol == pair.1 && img.relocs[0].kind is .GotPcRel
++        let _ = macho64_object_bytes(img)?
++    }
++    assert (try dxc_address("epoll_create1", .X86_64MacOs)) is .Err(.Call(.UnavailableCTargetOrCallback))
++}
++
++test "Intel Darwin cold object links and runs a separately compiled C provider on the native host" {
++    if !(std.os.macos() && (provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.X86_64) })) { return }
++    let entry = macho64_object_bytes(dxc_image(0, .X86_64MacOs)?)?
++    let callee = macho64_object_bytes(dxc_image(1, .X86_64MacOs)?)?
++    provide { std.sys.Host, std.sys.FsSys, std.os.FdAtSys, std.os.Libc } {
++        let dir = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-darwin-x64-cold")?
++        defer { let _ = try std.os.remove_all(dir) }
++        std.sys.Fs.write_atomic("$dir/entry.o", entry.view_of())?
++        std.sys.Fs.write_atomic("$dir/callee.o", callee.view_of())?
++        let source = "extern unsigned long cold_entry(void);\nunsigned long _cold_provider(unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long e,unsigned long f,unsigned long g){return a+2*b+3*c+4*d+5*e+6*f+7*g;}\nint main(void){return cold_entry()!=140;}\n"
++        let text = std.bytes.of_str(source)
++        std.sys.Fs.write_atomic("$dir/provider.c", text.view_of())?
++        let cmd = std.sys.command("/usr/bin/clang")
++        cmd.args = ["-arch","x86_64","-mmacosx-version-min=14.0","$dir/provider.c","$dir/entry.o","$dir/callee.o","-o","$dir/cold"]
++        let link = std.sys.Process.run_status(cmd)?
++        assert link.status is .Code { code: 0 }
++        let run = std.sys.Process.run_status(std.sys.command("$dir/cold"))?
++        assert run.status is .Code { code: 0 }
++    }
++}
+diff --git a/compiler/asm/lower_x64.blood b/compiler/asm/lower_x64.blood
+index 5a3511a..fe6b41c 100644
+--- a/compiler/asm/lower_x64.blood
++++ b/compiler/asm/lower_x64.blood
+@@ -102,12 +102,29 @@ priv fn x64_symbol(m: BirModule, move supplied: Option<str>, def: u32) -> str {
+ 
+ pub const X64_C_IMPORT: str = "C:"
+ 
++/// The two SysV targets served by this encoder. Windows also runs x86-64
++/// instructions, but has a different argument register bank and cannot use it.
++pub fn native_sysv_x64(on: LlvmTarget) -> bool { on is .X86_64Linux || on is .X86_64MacOs }
++
++/// Input names are unprefixed LLVM identifiers. A leading underscore in the C
++/// name is part of its name; the Mach-O object prefix is added exactly once.
++fn x64_object_name(on: LlvmTarget, move name: str) -> str {
++    if on is .X86_64MacOs { "_$name" } else { move name }
++}
++
++/// The resident ELF loader tags C imports; an ordinary Darwin MH_OBJECT
++/// instead references the C linker name selected by the same alias table as LLVM.
++fn x64_c_name(on: LlvmTarget, dev: bool, name: str) -> str {
++    if on is .X86_64MacOs { return target_c_symbol_alias(on, name) ?? name.clone() }
++    if dev { "$X64_C_IMPORT$name" } else { name.clone() }
++}
++
+ pub fn lower_dev_x64(move m: BirModule, def: u32, move syms: Vec<AsmSymbol>, move program: NativeProgram, on: LlvmTarget) -> ObjImage fails { NativeGap } {
+     x64_lower(move m, [def], move syms, .Some(program), on)?
+ }
+ 
+ priv fn x64_lower(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, move program: Option<NativeProgram>, on: LlvmTarget) -> ObjImage fails { NativeGap } {
+-    if !(on is .X86_64Linux) { fail NativeGap.Target(.LinuxX64Only) }
++    if !native_sysv_x64(on) { fail NativeGap.Target(.SysVX64Only) }
+     native_image(m, defs, syms, on, program)?
+ }
+ 
+diff --git a/compiler/asm/native.blood b/compiler/asm/native.blood
+index 8ff2f7a..662130f 100644
+--- a/compiler/asm/native.blood
++++ b/compiler/asm/native.blood
+@@ -467,7 +467,7 @@ priv fn native_image(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on: Llv
+         } else {
+             native_lookup_sym(mut c, syms, d)
+         }
+-        let name = if c.x86() { x64_symbol(m, move supplied, d) } else {
++        let name = if c.x86() { x64_object_name(on, x64_symbol(m, move supplied, d)) } else {
+             let label = supplied ?? (f.export_name.clone() ?? continue)
+             arm64_symbol(target, label)
+         }
+diff --git a/compiler/asm/native/abi.blood b/compiler/asm/native/abi.blood
+index c49c1aa..cc05d3d 100644
+--- a/compiler/asm/native/abi.blood
++++ b/compiler/asm/native/abi.blood
+@@ -49,7 +49,7 @@ struct NativeSig {
+     caller: Option<(NativeLoc, NativeLoc)> = .None
+     overflow: bool = false
+ }
+-priv fn NativeSig.gprs(p: NativeSig) -> u64 { if p.on is .X86_64Linux { 6 } else { 8 } }
++priv fn NativeSig.gprs(p: NativeSig) -> u64 { if native_sysv_x64(p.on) { 6 } else { 8 } }
+ fn NativeSig.spill(mut p: NativeSig, size: u64, align: u64) -> u64 {
+     let .Some(at) = align_up(p.stack, align) else { p.overflow = true; p.stack = 0u64; return 0u64 }
+     let .Some(sz) = align_up(size, align) else { p.overflow = true; p.stack = 0u64; return 0u64 }
+@@ -60,7 +60,7 @@ fn NativeSig.spill(mut p: NativeSig, size: u64, align: u64) -> u64 {
+ fn NativeSig.lane(mut p: NativeSig, fp: bool, size: u64) -> NativeLoc {
+     if fp && p.fp < 8 { p.fp += 1; return .Fp(p.fp - 1) }
+     if !fp && p.gp < p.gprs() { p.gp += 1; return .Gp(p.gp - 1) }
+-    let width = if p.on is .Aarch64MacOs || (p.on is .X86_64Linux && size > 8) { size } else { 8u64 }
++    let width = if p.on is .Aarch64MacOs || (native_sysv_x64(p.on) && size > 8) { size } else { 8u64 }
+     .Stack(p.spill(width, width))
+ }
+ 
+@@ -143,7 +143,7 @@ fn NativeSig.place(mut p: NativeSig, mut arg: NativeArg, whole: bool) {
+     let width = if n == 1 && s.size < 8 { s.size } else { 8u64 }
+     for k in 0..n {
+         // On x86-64 fastcc LLVM widens `<2 x float>` to `v4f32` (16-byte, 16-aligned stack slot on spill).
+-        let slot = if p.on is .X86_64Linux && (s.fp_pair & (1u64 << k.to_u32())) != 0 { 16u64 } else { width }
++        let slot = if native_sysv_x64(p.on) && (s.fp_pair & (1u64 << k.to_u32())) != 0 { 16u64 } else { width }
+         arg.lanes.push(p.lane(s.floating(k), slot))
+     }
+ }
+@@ -709,7 +709,7 @@ priv fn NativeCode.invoke(mut c: NativeCode, b: NativeBody, callee: u32, closure
+         else { ldr_x(mut c.a, .X16, .X29, b.reg(callee)); blr(mut c.a, .X16) }
+     } else if c.x86() {
+         let sym = x64_symbol(b.m, native_lookup_sym(mut c, b.syms, callee), callee)
+-        if b.dev { c.call_sym(move sym) } else { call_sym(mut c.x, move sym) }
++        if b.dev { c.call_sym(move sym) } else { let physical = x64_object_name(c.on, move sym); call_sym(mut c.x, move physical) }
+     } else if c.a.ext_syms.get_cloned(callee) is .Some(sym) { bl_sym(mut c.a, move sym) }
+     else {
+         let row = fn_row(c.memo.functions, callee) ?? fail NativeGap.Call(.MissingCallee)
+diff --git a/compiler/asm/native/closure.blood b/compiler/asm/native/closure.blood
+index 691f58a..b2cfa72 100644
+--- a/compiler/asm/native/closure.blood
++++ b/compiler/asm/native/closure.blood
+@@ -31,7 +31,7 @@ priv fn checked_i32(n: u64) -> Option<i32> {
+     if n > 0x7fff_ffffu64 { .None } else { .Some(n.to_i32()) }
+ }
+ fn NativeCode.address(mut c: NativeCode, d: G, move name: str) {
+-    if c.x86() { x64_mov_got(mut c.x, d.x(), move name) }
++    if c.x86() { let sym = x64_object_name(c.on, move name); x64_mov_got(mut c.x, d.x(), move sym) }
+     else { bl_sym(mut c.a, "$ARM64_CONST_GETTER$name"); c.mov(d, .A0) }
+ }
+ priv fn NativeCode.init_fn(mut c: NativeCode, b: NativeBody, dst: u32, code: u32) fails { NativeGap } {
+diff --git a/compiler/asm/native/emit.blood b/compiler/asm/native/emit.blood
+index ed47693..2caf51d 100644
+--- a/compiler/asm/native/emit.blood
++++ b/compiler/asm/native/emit.blood
+@@ -150,7 +150,7 @@ priv fn native_ensure_consts(mut c: NativeCode, m: BirModule) -> bool {
+     true
+ }
+ 
+-fn NativeCode.x86(c: NativeCode) -> bool { c.on is .X86_64Linux }
++fn NativeCode.x86(c: NativeCode) -> bool { native_sysv_x64(c.on) }
+ fn NativeCode.result(c: NativeCode) -> G { if c.x86() { .Acc } else { .A0 } }
+ fn NativeCode.label(mut c: NativeCode) -> Label { if c.x86() { x64_label(mut c.x) } else { a64_label(mut c.a) } }
+ fn NativeCode.bind(mut c: NativeCode, l: Label) {
+@@ -198,7 +198,7 @@ fn NativeCode.take_if(mut c: NativeCode, cond: When, d: G, s: G) {
+     else { csel(mut c.a, d.arm(), s.arm(), d.arm(), cond.arm()) }
+ }
+ fn NativeCode.call_sym(mut c: NativeCode, move name: str) {
+-    if c.x86() { x64_call_got(mut c.x, move name) }
++    if c.x86() { let sym = x64_object_name(c.on, move name); x64_call_got(mut c.x, move sym) }
+     else { bl_sym(mut c.a, if c.on is .Aarch64MacOs { "_$name" } else { name }) }
+ }
+ fn NativeCode.pool(mut c: NativeCode, d: G, at: u64) {
+@@ -242,7 +242,7 @@ fn NativeCode.traps(mut c: NativeCode, sites: NativeProgram) {
+         c.site_idx = edge.site_idx
+         c.site(sites, .A0)
+         let name = edge.trap.symbol()
+-        if c.x86() { x64_call_got(mut c.x, "__blood_trap_$name"); ud2(mut c.x) }
++        if c.x86() { c.call_sym("__blood_trap_$name"); ud2(mut c.x) }
+         else { c.call_sym("blood_dev_trap_$name"); brk(mut c.a, 1) }
+     }
+ }
+@@ -378,7 +378,7 @@ priv fn NativeCode.arena_space(mut c: NativeCode, b: NativeBody, saved: i32, cou
+     c.helper(b.sites, .A4, "arena_alloc")
+ }
+ priv fn NativeCode.link_drop(mut c: NativeCode, saved: i32, dst: i32, tag: str) {
+-    if c.x86() { x64_mov_got(mut c.x, .R8, "__blood_drop_slice_$tag") }
++    if c.x86() { c.address(.A4, "__blood_drop_slice_$tag") }
+     else {
+         bl_sym(mut c.a, "${ARM64_CONST_GETTER}___blood_drop_slice_$tag")
+         c.mov(.A4, .A0)
+diff --git a/compiler/asm/native/ffi.blood b/compiler/asm/native/ffi.blood
+index 2b318b9..70b40d3 100644
+--- a/compiler/asm/native/ffi.blood
++++ b/compiler/asm/native/ffi.blood
+@@ -4,7 +4,9 @@ namespace compiler
+ 
+ fn NativeCode.call_c(mut c: NativeCode, b: NativeBody, name: str) {
+     if c.x86() {
+-        if b.dev { c.call_sym("$X64_C_IMPORT$name") } else { call_sym(mut c.x, name.clone()) }
++        let symbol = x64_c_name(c.on, b.dev, name)
++        if b.dev { c.call_sym(move symbol) }
++        else { let physical = x64_object_name(c.on, move symbol); call_sym(mut c.x, move physical) }
+     } else { c.call_sym(name.clone()) }
+ }
+ 
+@@ -276,7 +278,7 @@ fn NativeCode.c_errno(mut c: NativeCode, b: NativeBody, errno: u32, ret: CRet, f
+     if bits < 64 { c.shl(r, (64 - bits).to_u32()) }
+     c.zero_flags(r)
+     c.branch(.Ge, ok)
+-    c.call_c(b, if c.on is .Aarch64MacOs { "__error" } else { "__errno_location" })
++    c.call_c(b, target_profile(c.on).errno_fn_name())
+     c.read(.Acc, r, 0, 4)
+     c.write(.Fp, at, .Acc, 4)
+     c.jump(failed)
+@@ -300,10 +302,11 @@ priv fn NativeCode.c_invoke(mut c: NativeCode, b: NativeBody, dst: u32, p: Nativ
+     else { c.call_c(b, sig.symbol) }
+ }
+ fn NativeCode.ccall(mut c: NativeCode, b: NativeBody, dst: u32, errno: Option<u32>, sig: CSignature, args: Vec<BirCallArg>) fails { NativeGap } {
++    if c.on is .X86_64MacOs && is_linux_only(sig.symbol) { fail NativeGap.Call(.UnavailableCTargetOrCallback) }
+     if sig.callbacks.len() != 0 || sig.ctx_params.len() != 0 || (sig.target_mask & (1u8 << target_profile(c.on).os_tag())) == 0 { fail NativeGap.Call(.UnavailableCTargetOrCallback) }
+     if errno is .Some && (!c_ret_supports_errno(sig.ret) || sig.kind is .Address) { fail NativeGap.Call(.NonIntegerCErrno) }
+     if sig.kind is .Address {
+-        if c.x86() { x64_mov_got(mut c.x, .Rax, if b.dev { "$X64_C_IMPORT${sig.symbol}" } else { sig.symbol.clone() }) }
++        if c.x86() { c.address(.Acc, x64_c_name(c.on, b.dev, sig.symbol)) }
+         else if !b.dev {
+             let name = if c.on is .Aarch64MacOs { "_${sig.symbol}" } else { sig.symbol.clone() }
+             adrp_sym(mut c.a, .X9, name.clone())
+diff --git a/compiler/asm/native/gap.blood b/compiler/asm/native/gap.blood
+index 7323ab8..6f90c09 100644
+--- a/compiler/asm/native/gap.blood
++++ b/compiler/asm/native/gap.blood
+@@ -58,7 +58,7 @@ pub enum NativeFrameGap {
+ }
+ 
+ @derive(Copy, Eq)
+-pub enum NativeTargetGap { LinuxX64Only }
++pub enum NativeTargetGap { LinuxX64Only, SysVX64Only, DarwinParkProvider }
+ 
+ /// A refusal is for the entire function. Object writers never see partially lowered bodies.
+ @derive(Eq)
+@@ -246,6 +246,8 @@ pub fn NativeFrameGap.text(r: NativeFrameGap) -> str {
+ pub fn NativeTargetGap.text(r: NativeTargetGap) -> str {
+     match r {
+         .LinuxX64Only => "this lowerer emits Linux x86-64 SysV only"
++        .SysVX64Only => "this lowerer emits Linux or macOS x86-64 SysV only"
++        .DarwinParkProvider => "Intel macOS parking needs its Sonoma-compatible program provider"
+     }
+ }
+ 
+diff --git a/compiler/asm/native/intrinsics.blood b/compiler/asm/native/intrinsics.blood
+index def7dd4..fd64fec 100644
+--- a/compiler/asm/native/intrinsics.blood
++++ b/compiler/asm/native/intrinsics.blood
+@@ -265,6 +265,10 @@ fn NativeCode.interrupt_set(mut c: NativeCode, b: NativeBody) fails { NativeGap
+     c.bind(done)
+ }
+ fn NativeCode.park(mut c: NativeCode, b: NativeBody, op: ParkOp, addr: u32, expected: Option<u32>) fails { NativeGap } {
++    // Intel Sonoma cannot call the Linux futex syscall, nor statically import
++    // os_sync (unavailable on 14.0–14.3). Keep this unit with its LLVM provider
++    // until the direct Program provider owns the optional parking routines.
++    if c.on is .X86_64MacOs { fail NativeGap.Target(.DarwinParkProvider) }
+     if c.on is .Aarch64MacOs {
+         if op is .Wait {
+             let exp = expected ?? fail NativeGap.Inst(.MissingWaitValue)
+@@ -307,7 +311,7 @@ fn NativeCode.global(mut c: NativeCode, b: NativeBody, def: u32) fails { NativeG
+     let key = if c.x86() { native_lookup_sym(mut c, b.syms, def) } else { c.a.ext_syms.get_cloned(def) }
+     let name = key ?? fail NativeGap.Const(.MissingConstSymbol)
+     if b.dev { c.address(.Ptr, move name) }
+-    else if c.x86() { lea_sym(mut c.x, .R11, name) }
++    else if c.x86() { let physical = x64_object_name(c.on, move name); lea_sym(mut c.x, .R11, move physical) }
+     else {
+         adrp_sym(mut c.a, .X16, name.clone())
+         add_pageoff_sym(mut c.a, .X16, .X16, name)
+diff --git a/compiler/codegen/target_profile.blood b/compiler/codegen/target_profile.blood
+index 9e775fe..7f101f0 100644
+--- a/compiler/codegen/target_profile.blood
++++ b/compiler/codegen/target_profile.blood
+@@ -943,3 +943,32 @@ pub fn compiler.target_ptr_width(t: LlvmTarget) -> PtrWidth {
+ pub fn target_os_tag(t: LlvmTarget) -> u8 {
+     target_profile(t).os_tag()
+ }
++
++/// Maps libc names to the target's modern C ABI. Android shares Linux's OS tag but Bionic
++/// exports `__errno` instead of `__errno_location`. Intel Darwin's unsuffixed stat functions
++/// are the legacy inode32 ABI; SDK headers select the INODE64 entry points for the modern
++/// struct stat used by std.sys.CStat. arm64 Darwin has only the modern unsuffixed entry points.
++/// Returns None without allocation when no rewrite applies. // kaizen:allow-compat
++pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
++    if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
++        return Option.Some("__errno")
++    }
++    if t is LlvmTarget.X86_64MacOs {
++        if symbol == "stat" || symbol == "lstat" || symbol == "fstat" || symbol == "fstatat" {
++            return Option.Some("${symbol}$$INODE64")
++        }
++        // Darwin LP64's ordinary, cancelable select is the POSIX 10.5 ABI. On Intel
++        // the unversioned entry rounds 1..9999 us to 10 ms (including terminal restore
++        // retries); arm64 has only the modern ABI. Keep explicit extension names intact.
++        if symbol == "select" { return Option.Some("select$$1050") }
++    }
++    Option.None
++}
++
++/// The Linux-only half: `pipe2` (the atomic CLOEXEC pipe) has no `_pipe2` in an older macOS SDK,
++/// and `sched_getaffinity` and `getdents64` (bulk directory read; Darwin uses `__getdirentries64`)
++/// have no Darwin entry points at all, so a Darwin unit traps on them instead of failing to link
++/// (a test run is `-O0`, which keeps the call in the body).
++pub fn is_linux_only(symbol: str) -> bool {
++    symbol == "epoll_create1" || symbol == "epoll_ctl" || symbol == "epoll_wait" || symbol == "timerfd_create" || symbol == "timerfd_settime" || symbol == "signalfd" || symbol == "pipe2" || symbol == "eventfd" || symbol == "sched_getaffinity" || symbol == "getdents64" || symbol == "getauxval"
++}
+diff --git a/compiler/emit/dev/projection.blood b/compiler/emit/dev/projection.blood
+index 15cb767..1975ce0 100644
+--- a/compiler/emit/dev/projection.blood
++++ b/compiler/emit/dev/projection.blood
+@@ -415,7 +415,8 @@ priv fn dev_lower_input(move raw_uin: compiler.UnitInput, owner: str, process: b
+ 
+ priv fn dev_lower_input_with(move raw_uin: compiler.UnitInput, owner: str, process: bool, verify: DevVerify, mut pool: GluePool, mut seen: Set<str>, leaf_owners: Vec<str> = []) -> Result<(compiler.ObjImage, u8, Vec<str>), DevGap> fails { EmitFault } {
+     let target = compiler.target_from_triple(raw_uin.target)
+-    if !(target is .Some(.Aarch64MacOs) && raw_uin.rt_mode is .Program || target is .Some(.X86_64Linux) && raw_uin.rt_mode is .Resident) || !(compiler.unit_locate_mode(raw_uin) is .Off) {
++    // Intel Darwin cold objects use normal Program symbols, never the Linux Resident provider.
++    if !((target is .Some(.Aarch64MacOs) || target is .Some(.X86_64MacOs)) && raw_uin.rt_mode is .Program || target is .Some(.X86_64Linux) && raw_uin.rt_mode is .Resident) || !(compiler.unit_locate_mode(raw_uin) is .Off) {
+         return .Err(DevGap { reason: "incompatible development target" })
+     }
+     if raw_uin.function.counted is .None { fail EmitFault.BodyGap { item: owner.clone(), reason: "missing solved ownership" } }
+diff --git a/compiler/emit/native/dev.blood b/compiler/emit/native/dev.blood
+index 035a883..081b143 100644
+--- a/compiler/emit/native/dev.blood
++++ b/compiler/emit/native/dev.blood
+@@ -333,7 +333,7 @@ priv fn dev_lower_program_deps(mut uin: compiler.UnitInput, move sites: compiler
+         rows = compiler.dev_type_glue(uin, m, mut sites.glue, mut sites.inline_strings, mut sites.thunks, mut sites.disposers, mut sites.packets, mut seen)?
+     } catch { compiler.BodyGap { reason } => fail DevGap { reason: "type glue: $reason" } }
+     let syms = dev_unit_syms(uin)
+-    let img = if on is .X86_64Linux {
++    let img = if compiler.native_sysv_x64(on) {
+         try { compiler.lower_dev_x64(move m, def, move syms, move sites, on)? }
+             catch { gap => fail DevGap { reason: gap.text(on) } }
+     } else {
+diff --git a/compiler/llvm/runtime/libc.blood b/compiler/llvm/runtime/libc.blood
+index c8d6e53..9e0db1e 100644
+--- a/compiler/llvm/runtime/libc.blood
++++ b/compiler/llvm/runtime/libc.blood
+@@ -34,27 +34,6 @@ pub fn target_errno_fn(t: LlvmTarget) -> str {
+     target_profile(t).errno_fn_name()
+ }
+ 
+-/// Maps libc names to the target's modern C ABI. Android shares Linux's OS tag but Bionic
+-/// exports `__errno` instead of `__errno_location`. Intel Darwin's unsuffixed stat functions
+-/// are the legacy inode32 ABI; SDK headers select the INODE64 entry points for the modern
+-/// struct stat used by std.sys.CStat. arm64 Darwin has only the modern unsuffixed entry points.
+-/// Returns None without allocation when no rewrite applies. // kaizen:allow-compat
+-pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
+-    if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
+-        return Option.Some("__errno")
+-    }
+-    if t is LlvmTarget.X86_64MacOs {
+-        if symbol == "stat" || symbol == "lstat" || symbol == "fstat" || symbol == "fstatat" {
+-            return Option.Some("${symbol}$$INODE64")
+-        }
+-        // Darwin LP64's ordinary, cancelable select is the POSIX 10.5 ABI. On Intel
+-        // the unversioned entry rounds 1..9999 us to 10 ms (including terminal restore
+-        // retries); arm64 has only the modern ABI. Keep explicit extension names intact.
+-        if symbol == "select" { return Option.Some("select$$1050") }
+-    }
+-    Option.None
+-}
+-
+ /// Whether `symbol` is a C function only another OS's kernel/libc has: the head defines it as a
+ /// trap instead of declaring it, so the link succeeds and a call that does run stops loudly.
+ /// On Windows this traps only Darwin-only and Linux-only symbols, never POSIX symbols that a
+@@ -83,14 +62,6 @@ pub fn is_darwin_only(symbol: str) -> bool {
+         || symbol == "objc_exception_throw" || is_objc_try_symbol(symbol)
+ }
+ 
+-/// The Linux-only half: `pipe2` (the atomic CLOEXEC pipe) has no `_pipe2` in an older macOS SDK,
+-/// and `sched_getaffinity` and `getdents64` (bulk directory read; Darwin uses `__getdirentries64`)
+-/// have no Darwin entry points at all, so a Darwin unit traps on them instead of failing to link
+-/// (a test run is `-O0`, which keeps the call in the body).
+-pub fn is_linux_only(symbol: str) -> bool {
+-    symbol == "epoll_create1" || symbol == "epoll_ctl" || symbol == "epoll_wait" || symbol == "timerfd_create" || symbol == "timerfd_settime" || symbol == "signalfd" || symbol == "pipe2" || symbol == "eventfd" || symbol == "sched_getaffinity" || symbol == "getdents64" || symbol == "getauxval"
+-}
+-
+ /// Target-aware C ABI integer extension attribute for scalar `s`, projected from `TARGET_PROFILES`:
+ /// Darwin (`Aarch64MacOs`, `X86_64MacOs`), x86-64 System V (`X86_64Linux`), and WebAssembly
+ /// (`Wasm32Unknown`, `Wasm32Wasi`) preserve `llvm_scalar_row(s).c_ext` (`signext`/`zeroext`); standard
