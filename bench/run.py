@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -23,10 +24,11 @@ FF = Path(shutil.which('ffmpeg')).resolve()
 CACHE = Path.home()/'Library/Caches'
 WORK = ROOT/'build/bench'
 WORK.mkdir(exist_ok=True)
-CHROME = Path(os.getenv('CHROME') or sorted(CACHE.glob('ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac-arm64/chrome-headless-shell'))[-1])
+CACHE_ARCH = 'arm64' if platform.machine() == 'arm64' else 'x64'
+CHROME = Path(os.getenv('CHROME') or sorted(CACHE.glob(f'ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac-{CACHE_ARCH}/chrome-headless-shell'))[-1])
 ELECTRON = Path(os.getenv('ELECTRON') or WORK/'Electron.app/Contents/MacOS/Electron')
 if not ELECTRON.exists():
-    archive = sorted(CACHE.glob('electron/*/electron-*-darwin-arm64.zip'))[-1]
+    archive = sorted(CACHE.glob(f'electron/*/electron-*-darwin-{CACHE_ARCH}.zip'))[-1]
     sp.run(['ditto','-x','-k',archive,WORK],check=True)
 TRIALS = 3
 CAPTURES = 8

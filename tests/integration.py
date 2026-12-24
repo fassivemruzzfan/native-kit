@@ -4,6 +4,7 @@ import contextlib
 import functools
 import http.server
 import json
+import platform
 from pathlib import Path
 import struct
 import subprocess
@@ -193,7 +194,10 @@ def media(call, tmp, clip):
     assert len(batch['paths']) == 2 and all(cli('media_probe',path=p)['width']==100 for p in batch['paths'])
     for codec, options in [('h264',{}), ('hevc',{}), ('hevc',{'preferSpeed':False})]:
         output = str(tmp/(codec+('-quality' if options else '')+'.mp4'))
-        assert call('media_transcode',path=path,output=output,codec=codec,**options)['hardware']
+        result = call('media_transcode',path=path,output=output,codec=codec,**options)
+        assert isinstance(result['hardware'], bool), result
+        if platform.machine() == 'arm64':
+            assert result['hardware'], result
         meta = json.loads(run('ffprobe','-v','error','-show_streams','-of','json',output))['streams']
         assert {s['codec_name'] for s in meta} == {codec,'aac'}
         video = next(s for s in meta if s['codec_type']=='video')

@@ -1,6 +1,6 @@
 # Blood Native Kit SDK
 
-Use the extracted `BloodNativeKit` folder on Apple Silicon, macOS 14+. The SDK includes its runtime. Consumers need no Blood compiler. WebKit requires a logged-in desktop session, including for offscreen capture. In the source repo, run `make package` and change into `dist/BloodNativeKit` before trying the commands below.
+Use the extracted `BloodNativeKit` folder on the matching Mac architecture (arm64 or x86_64), macOS 14+. The SDK includes its runtime. Consumers need no Blood compiler. WebKit requires a logged-in desktop session, including for offscreen capture. In the source repo, run `make package` and change into `dist/BloodNativeKit` before trying the commands below.
 
 | Host | Entry point | Lifetime |
 | --- | --- | --- |
@@ -144,4 +144,4 @@ Check `bnk_version() == 2` and use `bnk_request(line, len, out, capacity)` for t
 
 Viewport dimensions and pointer coordinates use CSS pixels. PNG dimensions use backing pixels. For a screenshot click, convert each axis separately, for example `x = pixelX * viewport.width / screenshot.width`.
 
-Use one `tabId` per live tab, up to 32 per process. The default ID is `default`. Refresh snapshot locators after a new snapshot or navigation. Accessibility data comes from DOM and ARIA including open shadow roots and same-origin frames. Detached captures can omit hardware layers. Trusted local assets use `kit://app/` with an absolute directory `root` and an ephemeral store. Only local pages have native IPC. Media paths must be absolute. Use fresh destination files. Inline PNGs are limited to 24 MiB. For `film_frames` select one of `seconds`, `frames` or `count`. Hardware H.264 and HEVC transcodes require available VideoToolbox encoders.
+Use one `tabId` per live tab, up to 32 per process. The default ID is `default`. Refresh snapshot locators after a new snapshot or navigation. Accessibility data comes from DOM and ARIA including open shadow roots and same-origin frames. Detached captures can omit hardware layers. Trusted local assets use `kit://app/` with an absolute directory `root` and an ephemeral store. Only local pages have native IPC. Media paths must be absolute. Use fresh destination files. Inline PNGs are limited to 24 MiB. For `film_frames` select one of `seconds`, `frames` or `count`. Hardware H.264 and HEVC transcodes require available VideoToolbox encoders. Intel builds retry with software when hardware encoding fails, and report whether hardware was used.

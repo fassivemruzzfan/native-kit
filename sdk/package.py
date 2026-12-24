@@ -1,9 +1,10 @@
-"""Build the macOS arm64 SDK from the same Blood packages as the CLI."""
+"""Build a native macOS SDK from the same Blood packages as the CLI."""
 import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import platform
 import re
 import shutil
 import subprocess
@@ -16,7 +17,15 @@ BUILD = ROOT / 'build'
 DIST = ROOT / 'dist'
 NAME = 'BloodNativeKit'
 MODULE = 'CBloodNativeKit'
-SLICE = 'macos-arm64'
+ARCH = platform.machine()
+if ARCH not in ('arm64', 'x86_64'):
+    raise RuntimeError(f'Unsupported macOS SDK architecture: {ARCH}')
+SLICE = f'macos-{ARCH}'
+
+def check_arch(path):
+    actual = subprocess.check_output(['lipo', '-archs', path], text=True).strip().split()
+    if actual != [ARCH]:
+        raise ValueError(f'{path}: expected {ARCH}, found {actual}')
 
 
 def build_swift(package, work):
@@ -43,13 +52,14 @@ def build_swift(package, work):
     header = headers / 'bnk.h'
     subprocess.run([os.environ.get('BLOOD', str(Path.home() / '.local/bin/blood')), 'build', 'kit.cabi',
                     '--release', '--emit', 'staticlib', '--emit-header', header, '-o', library], cwd=work, check=True)
+    check_arch(library)
     if header.read_bytes() != (BUILD / 'bnk.h').read_bytes():
         raise ValueError('Static and dynamic Blood headers disagree')
     module = [f'module {MODULE} {{', '    header "bnk.h"', '    export *', *links, '}']
     (headers / 'module.modulemap').write_text('\n'.join(module) + '\n')
     info = dict(CFBundlePackageType='XFWK', XCFrameworkFormatVersion='1.0', AvailableLibraries=[
         dict(LibraryIdentifier=SLICE, LibraryPath=library.name, HeadersPath='Headers',
-             SupportedArchitectures=['arm64'], SupportedPlatform='macos')])
+             SupportedArchitectures=[ARCH], SupportedPlatform='macos')])
     (bundle / 'Info.plist').write_bytes(plistlib.dumps(info))
     shutil.copy2(SDK / 'Package.swift', package)
     shutil.copytree(SDK / 'Sources', package / 'Sources')
@@ -104,6 +114,8 @@ def assemble(package, work):
     }.items():
         path = package / target
         path.parent.mkdir(exist_ok=True)
+        if target in ('bin/bnk', 'lib/libbnk.dylib', 'lib/bnk.node'):
+            check_arch(source)
         shutil.copy2(source, path)
     shutil.copytree(SDK / 'examples', package / 'examples', dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('.build', '.swiftpm', '__pycache__', '.DS_Store'))

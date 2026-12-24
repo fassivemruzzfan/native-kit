@@ -213,7 +213,7 @@ static Object Frames(AVAsset *asset, AVAssetTrack *video, Object args, CGSize di
 
 // Keep both tracks moving. A full writer input can require samples from the other
 // track before it becomes ready again. Only one decoded sample is held per append.
-static NSString *Encode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio, Object args, NSURL *temporary) {
+static NSString *Encode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio, Object args, NSURL *temporary, BOOL hardware) {
     BOOL hevc = [args[@"codec"] isEqual:@"hevc"];
     if (!hevc && ![args[@"codec"] isEqual:@"h264"]) return @"Expected h264 or hevc";
     NSNumber *bitrate = args[@"bitrate"] ?: @6000000;
@@ -236,7 +236,8 @@ static NSString *Encode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio
         @{AVVideoCodecKey:hevc ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264,
           AVVideoWidthKey:@(video.naturalSize.width), AVVideoHeightKey:@(video.naturalSize.height),
           AVVideoCompressionPropertiesKey:compression,
-          AVVideoEncoderSpecificationKey:@{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES}},
+          AVVideoEncoderSpecificationKey:@{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@(hardware),
+              (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder:@(hardware)}},
         @{AVFormatIDKey:@(kAudioFormatMPEG4AAC),AVNumberOfChannelsKey:@2,AVSampleRateKey:@48000,AVEncoderBitRateKey:@128000}
     };
     NSMutableArray<AVAssetReaderTrackOutput *> *sources = [NSMutableArray array];
@@ -253,7 +254,12 @@ static NSString *Encode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio
         [sources addObject:source];
         [sinks addObject:sink];
     }
-    if (![reader startReading] || ![writer startWriting]) return reader.error.localizedDescription ?: writer.error.localizedDescription ?: @"Could not start encoder";
+    if (![reader startReading] || ![writer startWriting]) {
+        NSString *reason = reader.error.localizedDescription ?: writer.error.localizedDescription ?: @"Could not start encoder";
+        [reader cancelReading];
+        [writer cancelWriting];
+        return reason;
+    }
     [writer startSessionAtSourceTime:kCMTimeZero];
     BOOL finished[2] = {NO, !audio};
     double lastProgress = NSProcessInfo.processInfo.systemUptime;
@@ -302,10 +308,22 @@ static Object Transcode(AVAsset *asset, AVAssetTrack *track, AVAssetTrack *audio
     NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"mp4"];
     NSURL *temp = [NSURL fileURLWithPath:[path.stringByDeletingLastPathComponent stringByAppendingPathComponent:name]];
     @try {
-        NSString *error = Encode(asset,track,audio,args,temp);
+        BOOL hardware = YES;
+        NSString *error = Encode(asset,track,audio,args,temp,hardware);
+#if defined(__x86_64__)
+        // Intel VideoToolbox encoder capabilities vary by CPU/GPU generation and VM.
+        // Retry only with a fresh file and explicitly disable hardware on the second attempt.
+        if (error) {
+            NSString *hardwareError = error;
+            [NSFileManager.defaultManager removeItemAtURL:temp error:nil];
+            hardware = NO;
+            error = Encode(asset,track,audio,args,temp,hardware);
+            if (error) return Failure([NSString stringWithFormat:@"Hardware: %@; software: %@",hardwareError,error]);
+        }
+#endif
         if (error) return Failure(error);
         if (link(temp.fileSystemRepresentation,path.fileSystemRepresentation)) return Failure(@"Cannot publish completed video");
-        return @{@"output":path, @"codec":args[@"codec"], @"hardware":@YES};
+        return @{@"output":path, @"codec":args[@"codec"], @"hardware":@(hardware)};
     } @finally { [NSFileManager.defaultManager removeItemAtURL:temp error:nil]; }
 }
 

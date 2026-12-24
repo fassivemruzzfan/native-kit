@@ -4,7 +4,7 @@ pub fn tools() -> Vec<contract.Tool> {
     [
         contract.Tool { name: "media_probe", description: "Inspect local video or still image dimensions and metadata.", required: ["path"], optional: [] },
         contract.Tool { name: "film_frames", description: "Extract one PNG or a labelled contact sheet. Select seconds, constant-rate frames or an evenly spaced count (default 12).", required: ["path"], optional: ["seconds", "frames", "count", "columns", "maxSize", "output"] },
-        contract.Tool { name: "media_transcode", description: "Write an MP4 using a required hardware video encoder. Bitrate is bits per second. Set preferSpeed to false for default codec quality.", required: ["path", "output", "codec"], optional: ["bitrate", "preferSpeed"] },
+        contract.Tool { name: "media_transcode", description: "Write an MP4 using a hardware video encoder where available; Intel Macs can retry with software. Bitrate is bits per second. Set preferSpeed to false for default codec quality.", required: ["path", "output", "codec"], optional: ["bitrate", "preferSpeed"] },
         contract.Tool { name: "image_thumbnails", description: "Write numbered JPEG thumbnails into an existing directory.", required: ["paths", "directory"], optional: ["maxSize"] },
     ]
 }
