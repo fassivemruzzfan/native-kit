@@ -45,6 +45,10 @@ intel_host() {
     printf 'native host: %s %s\n' "$(uname -sm)" "$osver"
     export MACOSX_DEPLOYMENT_TARGET=14.0 BLOOD_CPU=generic
 }
+source_receipt() {
+    local action=$1 file=$2; shift 2
+    python3 -B "$here/source-receipt.py" "$action" --patches "$here/patches" --upstream "$REV" "$@" "$file"
+}
 prepare_source() {
     src="$work/source"
     mkdir "$src"
@@ -58,9 +62,10 @@ prepare_source() {
     [[ ${#patches[@]} -ge 2 ]] || die "missing compiler portability patches"
     for patch in "${patches[@]}"; do
         printf 'Apply %s\n' "${patch##*/}"
-        git -C "$src" apply --check "$patch"
-        git -C "$src" apply "$patch"
+        git -C "$src" apply --index --check "$patch"
+        git -C "$src" apply --index "$patch"
     done
+    source_receipt write "$work/COMPILER-SOURCE.json" --tree "$(git -C "$src" write-tree)"
     (cd "$src" && sh tools/stage-bootstrap-ws.sh "$work/bootstrap-ws")
     boot="$work/bootstrap-ws"
 }
@@ -91,15 +96,16 @@ build_host_compiler() {
     fi
 }
 pack_seed() {
-    local bin=$1
+    local bin=$1 receipt=$2
     mkdir "$work/transfer"
     mkdir "$work/seed-payload"
     cp "$bin" "$work/seed-payload/blood"
     chmod +x "$work/seed-payload/blood"
     bash "$here/verify-macho.sh" "$work/seed-payload/blood"
     printf '%s\n' "$REV" > "$work/seed-payload/UPSTREAM_REV"
+    cp "$receipt" "$work/seed-payload/COMPILER-SOURCE.json"
     # Keep executable mode intact across Actions artifact uploads.
-    tar -C "$work/seed-payload" -czf "$work/transfer/blood-x86_64.tar.gz" blood UPSTREAM_REV
+    tar -C "$work/seed-payload" -czf "$work/transfer/blood-x86_64.tar.gz" blood UPSTREAM_REV COMPILER-SOURCE.json
     (cd "$work/transfer" && shasum -a 256 blood-x86_64.tar.gz > SHA256SUMS.txt)
 }
 verify_seed_archive() {
@@ -128,7 +134,7 @@ case "$1" in
         # Release path uses upstream LLVM cross backend. Do not use native
         # --dev backend for cross architecture.
         (cd "$boot" && "$work/blood-host" --db "$work/cross-db" build --target macos-x64 --opt 1 blood.drive.main -o "$work/blood-x86_64")
-        pack_seed "$work/blood-x86_64"
+        pack_seed "$work/blood-x86_64" "$work/COMPILER-SOURCE.json"
         ;;
     emit-linux)
         [[ $# -eq 2 ]] || usage
@@ -143,6 +149,7 @@ case "$1" in
         grep -Eq '^[0-9]{4}-[^ ]+\.ll [0-9]' "$work/ir/MANIFEST.txt"
         test -s "$work/ir/bootstrap.sh"
         printf '%s\n' "$REV" > "$work/ir/UPSTREAM_REV"
+        cp "$work/COMPILER-SOURCE.json" "$work/ir/COMPILER-SOURCE.json"
         mkdir "$work/transfer"
         tar -C "$work" -czf "$work/transfer/blood-x86_64-ir.tar.gz" ir
         (cd "$work/transfer" && sha256sum blood-x86_64-ir.tar.gz > SHA256SUMS.txt)
@@ -154,12 +161,13 @@ case "$1" in
         new_work "$3"
         tar -xzf "$archive" -C "$work"
         test "$(cat "$work/ir/UPSTREAM_REV")" = "$REV"
+        source_receipt verify "$work/ir/COMPILER-SOURCE.json"
         grep -qx 'target: x86_64-apple-darwin' "$work/ir/MANIFEST.txt"
         grep -E '^cflags:.*--target=x86_64-apple-macosx14\.0([. ]|$)' "$work/ir/MANIFEST.txt"
         # The emitted script is produced by the pinned and checked-out compiler,
         # contains all its listed IR/native sources, and links with Clang alone.
         (cd "$work/ir" && CC="$(xcrun --find clang)" JOBS="$BLOOD_JOBS" sh bootstrap.sh)
-        pack_seed "$work/ir/blood0"
+        pack_seed "$work/ir/blood0" "$work/ir/COMPILER-SOURCE.json"
         ;;
     native)
         [[ $# -eq 3 ]] || usage
@@ -169,12 +177,16 @@ case "$1" in
         mkdir "$work/intel-seed"
         tar -xzf "$archive" -C "$work/intel-seed"
         test "$(cat "$work/intel-seed/UPSTREAM_REV")" = "$REV"
+        # Refuse a transfer prepared with different compiler patches, including when
+        # upstream Blood has not changed. Check before executing the transferred seed.
+        source_receipt verify "$work/intel-seed/COMPILER-SOURCE.json"
+        prepare_source
+        cmp "$work/intel-seed/COMPILER-SOURCE.json" "$work/COMPILER-SOURCE.json" || die "seed differs from the actual patched Git tree"
         seed="$work/intel-seed/blood"
         chmod +x "$seed"
         codesign --force --sign - --timestamp=none "$seed"
         bash "$here/verify-macho.sh" "$seed"
         "$seed" --version
-        prepare_source
         mkdir "$work/install"
         blood="$work/install/blood"
         (cd "$boot" && BLOOD_QUERY_PROFILE=1 "$seed" --db "$work/self-db" --json build blood.drive.main -o "$blood") > "$work/self-build.json"
@@ -230,6 +242,8 @@ case "$1" in
         fi
         chmod -R u+rwX,go+rX,go-w "$work/install/std-store"
         printf '%s\n' "$REV" > "$work/install/UPSTREAM_REV"
+        mkdir -p "$work/install/share/native-kit"
+        cp "$work/COMPILER-SOURCE.json" "$work/install/share/native-kit/compiler-source.json"
         # Gate the portable package outside the compiler checkout, not against
         # a stale stage1 executable or a source checkout's std/.
         mkdir "$work/clean"

@@ -7,6 +7,14 @@ source revision, applies this repository's compiler patches in lexical order and
 archive against upstream's SHA-256 manifest. A verified seed builds the patched compiler for its native
 host before using the patched cross target.
 
+Each IR/seed transfer includes a compiler-source receipt recording the upstream revision, the
+ordered SHA-256 of every port patch, and the actual Git tree ID after applying those patches.
+The receiving script checks the receipt against this native-kit checkout before invoking the
+transferred code. The native build also checks the prepared tree. Use the same compiler patch
+set on both machines; rebuild transfers made before receipts existed. The published compiler
+keeps this receipt at `share/native-kit/compiler-source.json`. It identifies declared source
+inputs, not a signature, reproducible binary hash, or replacement for trusting the producer.
+
 The [Intel workflow](../.github/workflows/intel.yml) uses free standard public-repository GitHub-hosted
 runners. Its default route emits portable LLVM IR on Linux x86_64 (16 GiB standard runner); the same
 workflow can be manually dispatched with `arm-cross` to compile a native Apple Silicon stage1 and then
@@ -48,14 +56,14 @@ upstream Intel release is assumed.
 
 ### Build from source
 
-For a local Apple Silicon system running macOS 15+ with Xcode/CLT, Git and jq:
+For a local Apple Silicon system running macOS 15+ with Xcode/CLT, Python 3.8+, Git and jq:
 
 ```sh
 bash compiler/bootstrap.sh cross-arm /tmp/blood-arm-stage
 # Copy both /tmp/blood-arm-stage/transfer files to your Intel Mac.
 ```
 
-Alternatively on a Linux x86_64 system with Git, clang, jq and tar:
+Alternatively on a Linux x86_64 system with Git, clang, jq, Python 3.8+ and tar:
 
 ```sh
 bash compiler/bootstrap.sh emit-linux /tmp/blood-linux-stage
@@ -64,7 +72,7 @@ bash compiler/bootstrap.sh emit-linux /tmp/blood-linux-stage
 bash compiler/bootstrap.sh link-ir /path/to/blood-x86_64-ir.tar.gz /tmp/blood-linked
 ```
 
-On the Intel Mac, with Xcode/CLT, Git and jq, set the path below to the transferred seed archive (from
+On the Intel Mac, with Xcode/CLT, Python 3.8+, Git and jq, set the path below to the transferred seed archive (from
 cross-arm or link-ir). Keep its SHA256SUMS.txt in the same directory. Only use archives whose producer
 you trust; they include executable compiler code.
 

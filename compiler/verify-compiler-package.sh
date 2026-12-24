@@ -24,6 +24,9 @@ for f in LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt UPSTREAM_R
     [[ -f "$st/$f" && -s "$st/$f" && ! -L "$st/$f" ]] || { printf 'missing package member: %s\n' "$f" >&2; exit 1; }
 done
 [[ "$(cat "$st/UPSTREAM_REV")" == "$(git -C "$src" rev-parse HEAD)" ]]
+python3 -B "$here/source-receipt.py" verify --patches "$here/patches" \
+    --upstream "$(git -C "$src" rev-parse HEAD)" --tree "$(git -C "$src" write-tree)" \
+    "$st/share/native-kit/compiler-source.json"
 codesign --verify --strict "$st/blood"
 codesign --verify --strict "$st/blood-dev"
 bash "$here/verify-macho.sh" "$st/blood" "$st/blood-dev"
@@ -37,4 +40,5 @@ sh "$src/tools/check-packaged-std.sh" "$st/blood"
 sh "$src/tools/smoke-real-pkg.sh" "$st/blood" "$src/pkg/toml"
 BLOOD="$st/blood" bash "$here/test-compiler-modes.sh"
 BLOOD="$st/blood" bash "$here/test-dev-backends.sh"
+python3 -B "$here/tests/dev-macho/test.py" "$src" "$st/blood"
 printf 'PASS: extracted compiler release, std-store, upstream release payload and TOML test suite\n'

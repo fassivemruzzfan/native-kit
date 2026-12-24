@@ -1,0 +1,25 @@
+namespace compiler;
+
+pub fn main() -> u8 {
+    // sub rsp,8; call *ext@GOTPCREL(%rip); mov ext@GOTPCREL(%rip),%rcx;
+    // call *%rcx; add rsp,8; ret.
+    let probe = ObjImage {
+        target: .X86_64,
+        text: [0x48u8,0x83,0xec,0x08,0xff,0x15,0,0,0,0,0x48,0x8b,0x0d,0,0,0,0,0xff,0xd1,0x48,0x83,0xc4,0x08,0xc3],
+        rodata: [],
+        symbols: [ObjSymDef { name: "_probe", kind: .Global, section: .Text, at: 0 }],
+        relocs: [RelocSite { section: .Text, at: 6, symbol: "_ext", kind: .GotPcRel, addend: -4 },
+                 RelocSite { section: .Text, at: 13, symbol: "_ext", kind: .GotPcRel, addend: -4 }]
+    }
+    let object = match try macho64_object_bytes(probe) {
+        .Err(.UnsupportedReloc) => return 18u8
+        .Err(_) => return 19u8
+        .Ok(bytes) => bytes
+    }
+    provide { std.sys.SystemFs } {
+        match try std.sys.Fs.write("blood-got.o", object) {
+            .Ok(_) => 0u8
+            .Err(_) => 20u8
+        }
+    }
+}

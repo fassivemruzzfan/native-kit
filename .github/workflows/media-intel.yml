@@ -9,6 +9,7 @@ on:
       - 'runtime/native/host.h'
       - 'Makefile'
       - 'tests/media_fallback.*'
+      - 'tests/ci/media-tools/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,8 +31,6 @@ jobs:
           test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
           sw_vers
           xcrun clang --version
-          if ! command -v ffmpeg >/dev/null; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
-          fi
+          python3 tests/ci/media-tools/install.py
       - name: Run real standalone H.264 and HEVC fallback tests
         run: make test-media-intel

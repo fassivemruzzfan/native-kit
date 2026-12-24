@@ -20,7 +20,7 @@ def fixture(path):
 
 def pixels(path):
     return run('ffmpeg', '-v', 'error', '-xerror', '-i', str(path), '-map', '0:v:0',
-               '-vf', 'scale=32:24', '-vsync', '0', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1')
+               '-vf', 'scale=32:24', '-fps_mode', 'passthrough', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1')
 
 
 def verify(path, codec, original):

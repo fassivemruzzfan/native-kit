@@ -26,3 +26,7 @@ macOS 15 (or later) pass does not substitute for a native Sonoma 14.x run.
 Apple's [RequireHardware](https://developer.apple.com/documentation/videotoolbox/kvtvideoencoderspecification_requirehardwareacceleratedvideoencoder)
 requires accelerated encoding; [EnableHardware](https://developer.apple.com/documentation/videotoolbox/kvtvideoencoderspecification_enablehardwareacceleratedvideoencoder)
 set to false prohibits it. The software attempt omits hardware-only hints.
+
+### CI-only decoder dependencies
+
+On the hosted x86_64 Macs, `tests/ci/media-tools/install.py` uses 74 SHA-256-pinned conda-forge archives (about 74 MiB compressed), plus a separately pinned micromamba bootstrap. All downloads are verified before an offline install into the runner's temporary directory. Only wrappers for `ffmpeg` and `ffprobe` are added to later steps' PATH. The helper checks versions, encodes a real libx264 clip, identifies it with ffprobe and decodes it before the kit's tests begin. No codec binaries or conda environment are distributed in the SDK or compiler. Local `make test-media-intel` and `make verify` still use FFmpeg on your own PATH. A cross-platform archive check (`python3 tests/ci/media-tools/install.py --verify-downloads DIR`) checks bytes only, not macOS runtime behavior.

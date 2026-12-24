@@ -1,0 +1,84 @@
+--- a/compiler/asm/obj_macho64.blood
++++ b/compiler/asm/obj_macho64.blood
+@@ -26,6 +26,7 @@
+ pub const X86_64_RELOC_UNSIGNED: u32 = 0
+ pub const X86_64_RELOC_SIGNED: u32 = 1
+ pub const X86_64_RELOC_BRANCH: u32 = 2
++pub const X86_64_RELOC_GOT: u32 = 4
+ pub const ARM64_RELOC_UNSIGNED: u32 = 0
+ pub const ARM64_RELOC_BRANCH26: u32 = 2
+ pub const ARM64_RELOC_PAGE21: u32 = 3
+@@ -45,7 +46,11 @@
+             RelocKind.Pc32 => .Some(MachoReloc { r_type: X86_64_RELOC_SIGNED, pcrel: true }),
+             RelocKind.Plt32 => .Some(MachoReloc { r_type: X86_64_RELOC_BRANCH, pcrel: true }),
+             RelocKind.Abs64 => .Some(MachoReloc { r_type: X86_64_RELOC_UNSIGNED, pcrel: false }),
+-            RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => .None,
++            // The shared x64 emitter records both indirect calls and address loads as GotPcRel.
++            // Generic GOT keeps the indirection correct in both cases; GOT_LOAD would allow a
++            // MOV-to-LEA relaxation, which is invalid for an indirect call.
++            RelocKind.GotPcRel => .Some(MachoReloc { r_type: X86_64_RELOC_GOT, pcrel: true }),
++            RelocKind.Branch26 | .Jump26 | .Page21 | .PageOff12 => .None,
+         },
+         ObjTarget.Aarch64 => match kind {
+             RelocKind.Branch26 | .Jump26 => .Some(MachoReloc { r_type: ARM64_RELOC_BRANCH26, pcrel: true }),
+@@ -60,8 +65,8 @@
+ /// Whether a relocation kind's addend lives in a raw integer field rather than instruction bits.
+ priv fn macho_patches_field(kind: RelocKind) -> bool {
+     match kind {
+-        RelocKind.Pc32 | .Plt32 | .Abs64 => true,
+-        RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => false,
++        RelocKind.Pc32 | .Plt32 | .Abs64 | .GotPcRel => true,
++        RelocKind.Branch26 | .Jump26 | .Page21 | .PageOff12 => false,
+     }
+ }
+ 
+@@ -80,7 +85,12 @@
+                 addend + 4
+             }
+             RelocKind.Abs64 => addend,
+-            RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => fail ObjError.UnsupportedReloc,
++            RelocKind.GotPcRel => {
++                // x64_call_got and x64_mov_got reference the slot itself, never bytes past it.
++                if addend != -4 { fail ObjError.UnsupportedReloc }
++                0
++            }
++            RelocKind.Branch26 | .Jump26 | .Page21 | .PageOff12 => fail ObjError.UnsupportedReloc,
+         },
+         ObjTarget.Aarch64 => match kind {
+             RelocKind.Branch26 | .Jump26 | .Page21 | .PageOff12 => 0,
+--- a/compiler/asm/asm_tests.blood
++++ b/compiler/asm/asm_tests.blood
+@@ -1417,3 +1417,33 @@
+     assert dword_at(mixed_code, 1) == 5u32
+     assert dword_at(mixed_code, 6) == 0u32
+ }
++
++test "Intel Mach-O object emits unrelaxed external GOT slots for x64 indirect calls and address loads" {
++    // call *slot(%rip); mov slot(%rip),%rcx; ret. GotPcRel does not keep
++    // the opcode, so even a MOV must stay correct without GOT_LOAD relaxation.
++    let img = ObjImage {
++        target: .X86_64,
++        text: [0xffu8,0x15,0,0,0,0,0x48,0x8b,0x0d,0,0,0,0,0xc3],
++        rodata: [],
++        symbols: [ObjSymDef { name: "_probe", kind: .Global, section: .Text, at: 0 }],
++        relocs: [RelocSite { section: .Text, at: 2, symbol: "_ext", kind: .GotPcRel, addend: -4 },
++                 RelocSite { section: .Text, at: 9, symbol: "_ext", kind: .GotPcRel, addend: -4 }]
++    }
++    let obj = macho64_object_bytes(img)?
++    let first_section = MACHO_HEADER_BYTES + MACHO_SEGMENT_CMD_BYTES
++    let text_offset = std.bytes.load_u32_le(obj, first_section + 48).to_u64()
++    let reloc_offset = std.bytes.load_u32_le(obj, first_section + 56).to_u64()
++    assert std.bytes.load_u32_le(obj, first_section + 60) == 2u32
++    for i in 0u64..2u64 {
++        let site = if i == 0 { 2u32 } else { 9u32 }
++        assert std.bytes.load_u32_le(obj, text_offset + site.to_u64()) == 0u32
++        assert std.bytes.load_u32_le(obj, reloc_offset + 8u64 * i) == site
++        // Generic GOT type 4, external, length=4, PC-relative, _ext at nlist[1].
++        assert std.bytes.load_u32_le(obj, reloc_offset + 8u64 * i + 4u64) == 0x4d00_0001u32
++    }
++    img.relocs[0].addend = 0
++    assert (try macho64_object_bytes(img)) is .Err(.UnsupportedReloc)
++    img.relocs[0].addend = -4
++    img.target = .Aarch64
++    assert (try macho64_object_bytes(img)) is .Err(.UnsupportedReloc)
++}
