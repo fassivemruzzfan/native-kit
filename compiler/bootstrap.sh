@@ -72,8 +72,23 @@ build_host_compiler() {
     unset MACOSX_DEPLOYMENT_TARGET BLOOD_CPU
     (cd "$src"; BLOOD_RELEASE_REPO=anomalyco/blood BLOOD_SEED_DIR="$seed" GITHUB_PATH= GH_TOKEN= GITHUB_TOKEN= bash .github/release/seed.sh "$platform")
     "$seed/blood" --version
-    (cd "$boot" && "$seed/blood" --db "$work/host-db" build --dev blood.drive.main -o "$work/blood-host")
+    local host_source="$boot"
+    if [[ $platform == linux-x86_64 && ${BLOOD_HOST_PROJECTION:-0} == 1 ]]; then
+        local helper="$here/host-projection"
+        bash "$helper/build-scanner.sh" "$src" "$work/parser"
+        local scanner="$work/parser/blood-source-scan"
+        python3 -B "$helper/test-projection.py" "$scanner"
+        python3 -B "$helper/project-host.py" --scanner "$scanner" \
+          --source "$boot" --out "$work/linux-host-seed-ws" \
+          --receipt "$work/host-projection.json.gz"
+        python3 -B "$helper/verify-full.py" "$boot" "$work/host-projection.json.gz"
+        host_source="$work/linux-host-seed-ws"
+    fi
+    (cd "$host_source" && "$seed/blood" --db "$work/host-db" build --dev blood.drive.main -o "$work/blood-host")
     "$work/blood-host" --version
+    if [[ $host_source != "$boot" ]]; then
+        python3 -B "$here/host-projection/verify-full.py" "$boot" "$work/host-projection.json.gz"
+    fi
 }
 pack_seed() {
     local bin=$1
@@ -179,6 +194,7 @@ case "$1" in
             "compiler/comptime/worker_tests.blood|worker one-shot mode" \
             "compiler/llvm/llvm_preamble_tests.blood|Intel Darwin terminal select" \
             "compiler/llvm/crash_trace_tests.blood|x86 native crash ABI reads live signal frame" \
+            "compiler/llvm/crash_altstack_registration_tests.blood|failed pthread altstack registration preserves" \
             "compiler/llvm/cdylib_trap_abi_tests.blood|Darwin embedded thread-exit hook runs before the thread-locals are freed" \
             "std/rt/futex_tests.blood|rt_futex: live Darwin os_sync_wait_on_address_with_timeout outcomes and wake" \
             "std/sync/atomic_tests.blood|park_u32, wake_one_u32, and wake_all_u32 stress across threads"; do

@@ -1,0 +1,184 @@
+diff --git a/compiler/llvm/crash_altstack_registration_tests.blood b/compiler/llvm/crash_altstack_registration_tests.blood
+new file mode 100644
+index 0000000..e54492b
+--- /dev/null
++++ b/compiler/llvm/crash_altstack_registration_tests.blood
+@@ -0,0 +1,123 @@
++/// Fault-injection calls run in a child binary, against the actual emitted POSIX runtime.
++namespace compiler;
++
++test "failed pthread altstack registration preserves the caller stack, permits retry, and reclaims each mapping" {
++    let h = blood.drive_core.physical_host_target()
++    if !(h.llvm_target() is .X86_64MacOs | .Aarch64MacOs | .X86_64Linux | .Aarch64Linux) { return }
++    let kt = if target_is_darwin(h.llvm_target()) { "i64" } else { "i32" }
++    let orig = unit_rt_ir(RtInput { target: h.triple(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
++    let ti = extract_ir_fn(orig, "define hidden void @__blood_rt_thread_init()")
++    let dt = extract_ir_fn(orig, "define private void @__blood_altstack_dtor(ptr %asp)")
++    let ti2 = std.text.replace(std.text.replace(std.text.replace(ti, "@pthread_setspecific(", "@case_bind("), "@munmap(", "@case_unmap("), "@sigaltstack(", "@case_stack(")
++    let dt2 = std.text.replace(std.text.replace(dt, "@munmap(", "@case_unmap("), "@sigaltstack(", "@case_stack(")
++    let rt = std.text.replace(std.text.replace(orig, ti, ti2), dt, dt2)
++    rt.push("declare i32 @case_bind($kt, ptr) nounwind\ndeclare i32 @case_unmap(i64, i64) nounwind\ndeclare i32 @case_stack(ptr, ptr) nounwind\n")
++    let drv = """
++#define _GNU_SOURCE
++#define _DARWIN_C_SOURCE
++#include <errno.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <sys/mman.h>
++extern void __blood_rt_thread_init(void);
++static unsigned char foreign_stack[65536];
++static int mode, fail_bind, fail_stack, fail_clear, unmaps, binds, foreign_disables;
++int case_bind(pthread_key_t key, const void *value) {
++    if (value) {
++        ++binds;
++        if (fail_bind) { fail_bind = 0; return EINVAL; }
++    } else if (fail_clear) { fail_clear = 0; return EINVAL; }
++    return pthread_setspecific(key, value);
++}
++int case_unmap(int64_t p, int64_t n) {
++    if (n == 65536) ++unmaps;
++    return munmap((void *)(uintptr_t)p, (size_t)n);
++}
++int case_stack(const stack_t *s, stack_t *old) {
++    if (s && (s->ss_flags & SS_DISABLE)) {
++        stack_t cur;
++        if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE)
++            && cur.ss_sp == (void *)foreign_stack) ++foreign_disables;
++    } else if (s && fail_stack) { fail_stack = 0; errno = ENOMEM; return -1; }
++    return sigaltstack(s, old);
++}
++static void *worker(void *errp) {
++    int *err = errp, b = binds, n = unmaps;
++    stack_t user = {0}; user.ss_sp = foreign_stack; user.ss_size = sizeof(foreign_stack);
++    if (mode && sigaltstack(&user, NULL)) { *err=11; return NULL; }
++    if (mode == 2) { fail_stack=1; fail_clear=1; } else { fail_bind=1; }
++    __blood_rt_thread_init();
++    stack_t now;
++    if (sigaltstack(NULL, &now)) { *err=12; return NULL; }
++    if (mode ? ((now.ss_flags & SS_DISABLE) || now.ss_sp != (void *)foreign_stack)
++             : !(now.ss_flags & SS_DISABLE)) { *err=13; return NULL; }
++    if (binds != b+1 || unmaps != n+(mode != 2)) { *err=14; return NULL; }
++    if (mode == 2) {
++        // Clearing failed: the first token is still owned by the exit hook.
++        __blood_rt_thread_init();
++        if (binds != b+1 || unmaps != n) *err=15;
++        return NULL;
++    }
++    __blood_rt_thread_init(); __blood_rt_thread_init();
++    if (sigaltstack(NULL, &now) || now.ss_flags & SS_DISABLE || now.ss_size != 65536
++        || now.ss_sp == (void *)foreign_stack || binds != b+2) { *err=16; return NULL; }
++    // A host may replace our active stack before this thread's exit callback.
++    if (mode == 1 && sigaltstack(&user, NULL)) *err=17;
++    return NULL;
++}
++extern void __blood_rt_init(void);
++static void *own_stack_worker(void *arg) {
++    int *err = arg;
++    stack_t user = {0}, now;
++    user.ss_sp = foreign_stack; user.ss_size = sizeof(foreign_stack);
++    if (sigaltstack(&user,NULL)) { *err=31; return NULL; }
++    __blood_rt_thread_init();
++    if (sigaltstack(NULL,&now) || (now.ss_flags & SS_DISABLE) ||
++        now.ss_sp != user.ss_sp || now.ss_size != user.ss_size) *err=32;
++    return NULL;
++}
++// Actually exhaust process-private keys in this subprocess, not the host. Its initial
++// BLOOD_BACKTRACE=0 keeps Blood's key constructor dormant until all slots are reserved.
++static int exhausted(void) {
++    long cap = sysconf(_SC_THREAD_KEYS_MAX);
++    if (cap < 1 || cap > 65536) return 33;
++    pthread_key_t *keys = calloc((size_t)cap+1,sizeof(*keys));
++    if (!keys) return 34;
++    int r=0, rc=0; size_t n=0;
++    while (n <= (size_t)cap && !(r=pthread_key_create(&keys[n],NULL))) ++n;
++    if (r != EAGAIN || unsetenv("BLOOD_BACKTRACE")) rc=35;
++    if (!rc) {
++        __blood_rt_init();
++        pthread_t t;
++        if (pthread_create(&t,NULL,own_stack_worker,&rc) || pthread_join(t,NULL)) rc=36;
++    }
++    for (size_t i=0;i<n;++i) if(pthread_key_delete(keys[i]) && !rc) rc=37;
++    free(keys); return rc;
++}
++int main(int argc, char **argv) {
++    (void)argv;
++    if (argc > 1) return exhausted();
++    for (mode=0;mode<3;++mode) {
++        pthread_t t; int rc=0, before=unmaps;
++        if (pthread_create(&t, NULL, worker, &rc) || pthread_join(t, NULL)) return 20;
++        if (rc || unmaps != before+(mode==2 ? 1 : 2) || foreign_disables) {
++            fprintf(stderr,"mode=%d rc=%d unmaps=%d foreign_disables=%d\\n",mode,rc,unmaps-before,foreign_disables);
++            return rc ? rc : 21;
++        }
++    }
++    return 0;
++}
++"""
++    provide { std.os.Libc } {
++        let d = std.os.temp_dir("/tmp", "blood-altstack-reg-owner")?
++        defer { std.os.remove_all(d) ?? () }
++        shard_test_write("$d/rt.ll", rt)?
++        shard_test_write("$d/test.c", drv)?
++        let got = crash_test_run("set -eu; cd \"$$1\"; clang -std=c11 -O2 -pthread -Werror -Wno-override-module test.c rt.ll -o run; ./run; BLOOD_BACKTRACE=0 ./run exhausted", d.clone())?
++        std.r#test.assert_msg(got.status is .Code { code: 0 }, got.stderr)
++    }
++}
+diff --git a/compiler/llvm/llvm_crash_unwind.blood b/compiler/llvm/llvm_crash_unwind.blood
+index a59081f..c1b4e22 100644
+--- a/compiler/llvm/llvm_crash_unwind.blood
++++ b/compiler/llvm/llvm_crash_unwind.blood
+@@ -206,7 +206,11 @@ priv fn push_crash_altstack_dtor(mut out: str, layout: CrashTargetLayout, librar
+     if library { return }
+     push_ir_lines(mut out, [
+         "define private void @__blood_altstack_dtor(ptr %asp) cold noinline #0 {\nentry:\n  %ss = alloca [24 x i8], align 8",
+-        "  %has = icmp ne ptr %asp, null\n  br i1 %has, label %disable, label %done",
++        "  %has = icmp ne ptr %asp, null\n  br i1 %has, label %query, label %done",
++        // The host may replace our alternate stack. Disable only the mapping we own;
++        // never disable a different stack to free an already-detached mapping.
++        "query:\n  %qr = call i32 @sigaltstack(ptr null, ptr %ss)\n  %qok = icmp eq i32 %qr, 0\n  br i1 %qok, label %owner, label %done",
++        "owner:\n  %cur = load ptr, ptr %ss, align 8\n  %same = icmp eq ptr %cur, %asp\n  br i1 %same, label %disable, label %unmap",
+         "disable:\n  call void @llvm.memset.p0.i64(ptr align 8 %ss, i8 0, i64 24, i1 false)",
+         // Darwin validates ss_size even with SS_DISABLE. Passing a zero
+         // size returns ENOMEM and leaks one mapping per worker exit.
+@@ -238,20 +242,29 @@ priv fn push_crash_thread_init(mut out: str, link: str, target: LlvmTarget, layo
+         "  %is_en = icmp ne i8 %en, 0\n  br i1 %is_en, label %chk_ready, label %done",
+         "chk_ready:\n  %rp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_altstack_ready)",
+         "  %rdy = load i8, ptr %rp, align 1\n  %is_rdy = icmp ne i8 %rdy, 0",
+-        "  br i1 %is_rdy, label %done, label %install",
++        "  br i1 %is_rdy, label %done, label %check_key",
++        // Without a destructor the mapping cannot be owned by a transient worker.
++        // Leave its caller's alternate stack untouched; the installed process signal
++        // handler may still use the caller's stack.
++        "check_key:\n  %kst = load atomic i8, ptr @__blood_altstack_key_ok acquire, align 1",
++        "  %has_key = icmp eq i8 %kst, 2\n  br i1 %has_key, label %install, label %done",
+         "install:\n  %asp_i = call i64 @mmap(i64 0, i64 $CRASH_ALTSTACK_BYTES, i32 3, i32 ${layout.map_anon | 2}, i32 -1, i64 0)",
+         "  %asp_bad = icmp eq i64 %asp_i, -1\n  br i1 %asp_bad, label %done, label %map_ok",
+-        "map_ok:\n  %asp = inttoptr i64 %asp_i to ptr\n  call void @llvm.memset.p0.i64(ptr align 8 %ss, i8 0, i64 24, i1 false)",
++        "map_ok:\n  %asp = inttoptr i64 %asp_i to ptr\n  %key = load $key_ty, ptr @__blood_altstack_key, align $key_al",
++        // Register ownership before installing the stack. A refused key cannot leave a
++        // dangling active stack, change a caller-owned stack or leak the allocation.
++        "  %src = call i32 @pthread_setspecific($key_ty %key, ptr %asp)\n  %bound = icmp eq i32 %src, 0\n  br i1 %bound, label %set_stack, label %alt_fail",
++        "set_stack:\n  call void @llvm.memset.p0.i64(ptr align 8 %ss, i8 0, i64 24, i1 false)",
+         "  store ptr %asp, ptr %ss, align 8\n  %ss_sz = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_size_off}",
+         "  store i64 $CRASH_ALTSTACK_BYTES, ptr %ss_sz, align 8\n  %ss_fl = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_flags_off}",
+         "  store i32 0, ptr %ss_fl, align 4\n  %alt_rc = call i32 @sigaltstack(ptr %ss, ptr null)",
+-        "  %alt_ok = icmp eq i32 %alt_rc, 0\n  br i1 %alt_ok, label %alt_good, label %alt_fail",
++        "  %alt_ok = icmp eq i32 %alt_rc, 0\n  br i1 %alt_ok, label %keep_owned, label %unbind",
++        "unbind:\n  %clr = call i32 @pthread_setspecific($key_ty %key, ptr null)\n  %cleared = icmp eq i32 %clr, 0",
++        // If even clearing the valid key fails, its destructor still owns this mapping.
++        // Do not double-unmap or let a retry overwrite the outstanding registration.
++        "  br i1 %cleared, label %alt_fail, label %keep_owned",
+         "alt_fail:\n  %unm_rc = call i32 @munmap(i64 %asp_i, i64 $CRASH_ALTSTACK_BYTES)\n  br label %done",
+-        "alt_good:\n  store i8 1, ptr %rp, align 1",
+-        "  %kst = load atomic i8, ptr @__blood_altstack_key_ok acquire, align 1",
+-        "  %has_key = icmp eq i8 %kst, 2\n  br i1 %has_key, label %reg_dtor, label %done",
+-        "reg_dtor:\n  %key = load $key_ty, ptr @__blood_altstack_key, align $key_al",
+-        "  %src = call i32 @pthread_setspecific($key_ty %key, ptr %asp)\n  br label %done",
++        "keep_owned:\n  store i8 1, ptr %rp, align 1\n  br label %done",
+         "done:\n  ret void\n}\n",
+     ])
+ }

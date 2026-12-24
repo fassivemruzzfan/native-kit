@@ -40,7 +40,7 @@ on:
         description: 'Bootstrap compiler on Linux (portable IR) or Apple Silicon (Mach-O cross-build)'
         type: choice
         default: 'linux-ir'
-        options: ['linux-ir', 'arm-cross']
+        options: ['linux-ir', 'linux-ir-low-memory', 'arm-cross']
       intel_runner:
         description: 'Native Intel runner (not Sonoma 14.0)'
         type: choice
@@ -53,7 +53,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: intel-macos-${{ github.ref }}
+  group: intel-macos-v2-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -63,7 +63,7 @@ env:
 
 jobs:
   bootstrap-linux:
-    if: github.event_name != 'workflow_dispatch' || inputs.bootstrap == 'linux-ir'
+    if: github.event_name != 'workflow_dispatch' || inputs.bootstrap != 'arm-cross'
     # 16 GiB standard public runner; ARM standard Mac is only 7 GiB, whereas
     # upstream compiler builds have measured >12 GiB on 14 GiB ARM runners.
     runs-on: ubuntu-24.04
@@ -73,6 +73,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Bootstrap pinned compiler and export Intel Darwin IR
+        env:
+          BLOOD_HOST_PROJECTION: ${{ inputs.bootstrap == 'linux-ir-low-memory' && '1' || '0' }}
         run: |
           set -euo pipefail
           uname -sm

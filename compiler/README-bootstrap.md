@@ -11,6 +11,9 @@ The [Intel workflow](../.github/workflows/intel.yml) uses free standard public-r
 runners. Its default route emits portable LLVM IR on Linux x86_64 (16 GiB standard runner); the same
 workflow can be manually dispatched with `arm-cross` to compile a native Apple Silicon stage1 and then
 cross-build an x86_64 Mach-O. The ARM label only has 7 GiB; the optional route may exceed that capacity.
+If a full Linux seed build exhausts memory, the optional linux-ir-low-memory workflow dispatch route
+uses the guarded disposable host-only projection documented in [host-projection](host-projection/README.md).
+The native compiler self-build, tests, std-store and final release always use the original full source.
 Both routes run the resulting seed on a real Intel macOS runner to rebuild the compiler, seal a matching
 standard-library store, build the companion `blood-dev`, and run a clean-room compiler app plus all
 upstream native-kit `make verify` gates. Download the tested compiler and SDK from the workflow's artifacts
