@@ -1,0 +1,8 @@
+Package {
+    name: "app"
+    entry: "app.main"
+    ffi: Ffi {
+        symbols: ["native_answer"]
+        common: Link { c_sources: ["src/shim.c"] }
+    }
+}

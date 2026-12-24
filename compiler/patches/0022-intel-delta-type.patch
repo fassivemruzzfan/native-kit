@@ -1,0 +1,11 @@
+--- a/compiler/emit/dev/delta.blood
++++ b/compiler/emit/dev/delta.blood
+@@ -138,7 +138,7 @@
+     // ObjTarget.X86_64 alone cannot tell ELF from Mach-O. The planner's source target
+     // remains authoritative after moving and lowering each input. Reject a mixed batch
+     // before its symbols, ABI, or provider edges can enter a persistent directory.
+-    let backend = if changed_units.len() > 0u64 { dev_program_backend(changed_units[0].target) } else { .None }
++    let backend: Option<DevBackend> = if changed_units.len() > 0u64 { dev_program_backend(changed_units[0].target) } else { .None }
+     if changed_units.len() > 0u64 && (backend is .None || expected is .Some && backend != expected) { return .None }
+     for unit in changed_units { if dev_program_backend(unit.target) != backend { return .None } }
+     let is_macho = dev_macho_backend(backend)

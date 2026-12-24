@@ -27,3 +27,28 @@ and [Apple Silicon's explicit fast-backend test](https://github.com/anomalyco/bl
 `compiler/test-dev-backends.sh` is an acceptance test with the extracted Intel
 compiler. Its `--linux-smoke` path is a Linux control, not a substitute for
 running the Intel package on macOS.
+
+## Acceptance-only Intel direct route
+
+The default above is unchanged. An experimental K2 switch routes strict builds
+through the private Intel Mach-O Program emitter on a native Intel Mac running
+macOS 14 or later. The running compiler itself reads the CPU vendor, OS version
+and Rosetta status. Setting a target triple on another platform is not enough.
+The full public direct path is not certified until the native package passes
+the build **and** selected-test acceptance gates.
+
+Maintainers can exercise the build gate with matching package contents:
+
+```sh
+BLOOD_COMPILER=/absolute/path/to/blood \
+BLOOD_STD_STORE=/absolute/path/to/std-store \
+bash compiler/test-intel-direct-build.sh
+```
+
+The gate sets `BLOOD_EXPERIMENTAL_MACX64_DIRECT=1` in its private workspace. It
+checks actual signed output from `blood new demo`, unchanged/bodily edited
+builds, type- and flag-refusal preservation, finished-receipt separation and
+a live native C header change. Direct Program lowering does not mean the
+provider/runtime uses no external toolchain: its separate dylib is proved and
+linked. A Linux control, a Mach-O object, or a signed subprocess is not proof
+of a working Intel JIT.

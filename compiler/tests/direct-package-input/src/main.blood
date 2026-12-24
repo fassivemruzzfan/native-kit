@@ -1,0 +1,9 @@
+namespace app;
+shareable extern service Answer {
+    fn answer() -> u64 = "native_answer";
+}
+@cold fn next(value: u64) -> u8 { (value + 1u64).to_u8() }
+pub fn main() -> u8 {
+    let value = provide { Answer } { Answer.answer() }
+    next(value)
+}

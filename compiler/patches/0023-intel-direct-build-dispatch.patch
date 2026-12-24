@@ -1,0 +1,322 @@
+diff --git a/compiler/drive/build/image.blood b/compiler/drive/build/image.blood
+--- a/compiler/drive/build/image.blood
++++ b/compiler/drive/build/image.blood
+@@ -26,10 +26,15 @@
+     // Test invocation, its selection, its receipt and its native child. A state ABI or a C header
+     // asks for a link the direct image backends do not publish, so those builds take the
+     // receipt-and-link path.
+-    let .Build { dev: true, strip_blame: false, emit_ir: false, kind: .Executable, state_type, emit_header, sanitizer: compiler.Sanitizer.None, opt, .. } = cmd else { return false }
++    let .Build { dev: true, strip_blame: false, emit_ir: false, kind: .Executable, state_type, emit_header, sanitizer: compiler.Sanitizer.None, opt, lto, pgo, rt_prefix, .. } = cmd else { return false }
+     if state_type is .Some(_) || emit_header is .Some(_) { return false }
+     if opt is .Some(lvl) && blood.drive_core.opt_level_is_optimized(lvl) { return false }
+     let opts = blood.emit.ConductBuildOptions { symbols: cmd is .Build { symbols: true, .. } }
++    if compiler.target_from_triple(target) is .Some(.X86_64MacOs) {
++        if rt_prefix != "" || (lto is .Some(l) && !(l is .Off)) || (pgo is .Some(p) && !(p is .Off)) { return false }
++        let strict = cmd is .Build { no_fallback: true, .. } || blood.drive_core.env_is_one("BLOOD_DEV_STRICT")
++        return blood.emit.dev_macx64_candidate(.Dev, target, opts, strict)
++    }
+     blood.emit.dev_x64_candidate(.Dev, target, opts) || blood.emit.dev_arm64_candidate(.Dev, target, opts)
+ }
+ 
+@@ -48,6 +53,12 @@
+ fn qv2_host_image_with(mut cs: blood.query.QuerySession, mut disk: blood.drive_core.Disk, identity: blood.emit.BinaryIdentity, product: blood_core.Product, link: blood.query.LinkInputs, purpose: blood.drive_core.EmitPurpose, native_spec: blood.emit.NativeLinkSpec, sources: Map<blood.link.UnitId, compiler.UnitSource>, cache: str, host_cache: Option<str>, host_cache_access: blood.emit.HostCacheAccess, std_dev_runtime: Option<blood.dev.Layer1Ref>, output: str, backend: Option<blood.emit.DevBackend>, label: str, strict: bool = false) -> Option<blood.emit.DevPublished> needs { std.os.Libc, std.sys.Fs, blood.emit.DevProviderProbe } fails { HostRefusal } {
+     let opts = blood.emit.ConductBuildOptions {
+         target: link.request.target.clone(), cc_path: blood.drive_core.cc_program(), objs_dir: cache.clone(), host_cache: host_cache.clone(), host_cache_access, jobs: blood.emit.conduct_width(), link: native_spec.clone(), dev_backend: backend, std_dev_runtime: std_dev_runtime.clone(), strict
++    }
++    // Resolve the ISA request to its checked object format *before* proving package inputs.
++    // dev_package legitimately skips the Linux .X64 provider; a Darwin C/framework
++    // dependency must not disappear via that early return.
++    if purpose is .Dev && opts.dev_backend is .None && blood.emit.dev_macx64_candidate(purpose, link.request.target, opts, strict || blood.drive_core.env_is_one("BLOOD_DEV_STRICT")) {
++        opts.dev_backend = .Some(.MacX64)
+     }
+     try {
+         let package = blood.emit.dev_package(mut disk, opts, purpose)?
+diff --git a/compiler/drive/build/intel_dispatch_tests.blood b/compiler/drive/build/intel_dispatch_tests.blood
+new file mode 100644
+--- /dev/null
++++ b/compiler/drive/build/intel_dispatch_tests.blood
+@@ -0,0 +1,18 @@
++namespace blood.drive;
++
++test "Intel direct acceptance K2 close refuses incompatible command flags" {
++    provide { std.os.Libc } {
++        let t: str = "x86_64-apple-darwin"
++        let cmd = Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true }
++        assert !qv2_native(Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true, symbols:true }, t)
++        assert !qv2_native(Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true, opt:.Some(.O2) }, t)
++        assert !qv2_native(Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true, state_type:.Some("demo.State") }, t)
++        assert !qv2_native(Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true, emit_header:.Some("demo.h") }, t)
++        assert !qv2_native(Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true, kind:.Dylib }, t)
++        assert !qv2_native(Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true, lto:.Some(.Thin) }, t)
++        assert !qv2_native(Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true, pgo:.Some(.Use { profdata:"x" }) }, t)
++        assert !qv2_native(Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true, rt_prefix:"other" }, t)
++        assert !qv2_native(Command.Build { entry:"demo.main", out:"demo", dev:true, no_fallback:true, sanitizer:.Address }, t)
++        if !blood.emit.dev_macx64_experimental_host() { assert !qv2_native(cmd, t) }
++    }
++}
+diff --git a/compiler/drive/build/product/model.blood b/compiler/drive/build/product/model.blood
+--- a/compiler/drive/build/product/model.blood
++++ b/compiler/drive/build/product/model.blood
+@@ -314,6 +314,12 @@
+     if no_fallback {
+         bind.Pack.pack(0xFCu8, mut slot_bytes.items)
+     }
++    // Do not reuse or overwrite an ordinary LLVM/refusal receipt in acceptance mode.
++    // In particular, disabling the switch on the same output must not hit a warm
++    // experimental receipt before the normal --no-fallback check has run.
++    if compiler.target_from_triple(triple) is .Some(.X86_64MacOs) && qv2_native(inv.cmd, triple) {
++        bind.Pack.pack(0xFBu8, mut slot_bytes.items)
++    }
+     let slot = blood_core.digest("b2.drive.artifact-slot.v5", slot_bytes)
+     let raw: Vec<u8> = []
+     bind.Pack.pack(slot, mut raw.items)
+diff --git a/compiler/drive/build/product/verify.blood b/compiler/drive/build/product/verify.blood
+--- a/compiler/drive/build/product/verify.blood
++++ b/compiler/drive/build/product/verify.blood
+@@ -244,6 +244,14 @@
+         saved.output.clone()
+     }
+     let target = qv2_target_triple(inv.cmd)
++    if compiler.target_from_triple(target) is .Some(.X86_64MacOs) {
++        let direct = qv2_native(inv.cmd, target)
++        if direct || saved.dev_private_dir != "" || inv.cmd is .Build { no_fallback: true, .. } {
++            if !direct || saved.dev_private_dir == "" || saved.dev_standalone || saved.dev_dynamic {
++                return .Err("Intel direct receipt does not match current backend")
++            }
++        }
++    }
+     let parsed_opt = (try blood.drive_core.Target.parse_or_host(target)).ok()
+     let need_apple_dsym = symbols && blood.drive_core.link_is_image(kind) && match parsed_opt {
+         .Some(t) => t.is_apple()
+diff --git a/compiler/drive/qv2/artifacts.blood b/compiler/drive/qv2/artifacts.blood
+--- a/compiler/drive/qv2/artifacts.blood
++++ b/compiler/drive/qv2/artifacts.blood
+@@ -1048,7 +1048,7 @@
+     let native = !cold_oracle && !(env.cmd is .Build { strip_blame: true, .. }) && qv2_native(env.cmd, triple)
+     let no_fallback = env.cmd is .Build { no_fallback: true, .. }
+     if no_fallback && !native {
+-        if compiler.target_from_triple(triple) is .Some(.X86_64MacOs) {
++        if compiler.target_from_triple(triple) is .Some(.X86_64MacOs) && !blood.emit.dev_macx64_experimental_host() {
+             fail HostRefusal { text: "direct dev images are unavailable on Intel macOS (--no-fallback): omit --no-fallback to build with the LLVM backend" }
+         }
+         fail HostRefusal { text: "native dev backend refused for this build (--no-fallback): target $triple, selected build flags, cold-oracle mode, or BLOOD_DEV_BACKEND require the LLVM backend" }
+diff --git a/compiler/emit/dev/intel_dispatch.blood b/compiler/emit/dev/intel_dispatch.blood
+new file mode 100644
+--- /dev/null
++++ b/compiler/emit/dev/intel_dispatch.blood
+@@ -0,0 +1,97 @@
++/// K2's acceptance-only Intel Darwin selector. The ISA spelling `x64` does not
++/// choose an object format. The explicit switch, a native host and a qualified
++/// K2 product must agree before going anywhere near the MacX64 publisher.
++namespace blood.emit;
++
++@repr(C)
++priv struct DevIntelHostValue { data: [u8; 128] }
++
++@target(os: "macos")
++priv shareable extern service DevIntelHostSys {
++    fn query(name: str, mut out: DevIntelHostValue, mut length: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname"
++    fn errno_cell() -> Option<std.ffi.Ptr<i32>> = "__error"
++}
++
++/// A failing call is distinguishable from an absent OID. In particular, EPERM
++/// is not evidence that the current process is native. Query in this process:
++/// an external universal sysctl executable could observe a different architecture.
++priv fn dev_intel_sysctl(name: str, mut out: DevIntelHostValue, mut length: u64) -> i32 {
++    if !(std.os.target() is .MacOs) || name.len >= 128u64 || length > out.data.len { return -1i32 }
++    provide { DevIntelHostSys } {
++        // Materialize our thread's errno address before the call; read immediately after failure.
++        let cell = DevIntelHostSys.errno_cell() ?? return -1i32
++        let rc = DevIntelHostSys.query(name, mut out, mut length, 0u64, 0u64)
++        if rc == 0i32 { return 0i32 }
++        let err = provide { std.Unsafe } { cell.read() }
++        if err <= 0i32 { -1i32 } else { err }
++    }
++}
++
++priv fn dev_intel_translation_ok(code: i32, length: u64, val: DevIntelHostValue) -> bool {
++    // Apple's processIsTranslated contract: no such OID is explicitly native, otherwise
++    // require an exact 4-byte integer zero. Unknown syscall failures are never native.
++    code == std.os.ENOENT || (code == 0i32 && length == 4u64 &&
++        val.data[0] == 0u8 && val.data[1] == 0u8 && val.data[2] == 0u8 && val.data[3] == 0u8)
++}
++
++priv fn dev_intel_host_string(key: str) -> Option<str> {
++    let val = DevIntelHostValue { data: [0u8; 128] }
++    let n: u64 = val.data.len
++    if dev_intel_sysctl(key, mut val, mut n) != 0i32 || n < 2u64 || n > val.data.len || val.data[n - 1u64] != 0u8 { return .None }
++    let end = n - 1u64
++    for i in 0u64..end { if val.data[i] == 0u8 { return .None } }
++    (try std.bytes.to_str(val.data[0u64..end])).ok()
++}
++
++priv fn dev_intel_platform_ok(vendor: str, version: str) -> bool {
++    if vendor != "GenuineIntel" { return false }
++    // Parse the kernel's product-version field, not a user-overridable deployment target.
++    if version.len == 0u64 || version.len > 11u64 { return false }
++    let digits: u64 = 0
++    let fields: u64 = 1
++    for i in 0u64..version.len {
++        let ch = version.byte(i)
++        if ch == '.' {
++            if digits == 0u64 || fields == 3u64 { return false }
++            fields += 1u64
++            digits = 0u64
++        } else if std.text.is_ascii_digit(ch) && digits < 3u64 { digits += 1u64 }
++        else { return false }
++    }
++    if digits == 0u64 { return false }
++    let at = version.find(".") ?? version.len
++    let major = (try std.text.parse_u64(version[0u64..at])).ok() ?? return false
++    major >= 14u64
++}
++
++pub fn dev_macx64_experimental_host() -> bool needs { std.os.Libc } {
++    if !(std.os.target() is .MacOs) { return false }
++    // Exact opt-in only. Do not turn a legacy B2_ alias or general "strict" flag into the gate.
++    let gate = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_EXPERIMENTAL_MACX64_DIRECT") }
++    if gate != .Some("1") || !(std.os.host_arch_raw() is .Some(.X86_64)) { return false }
++    let val = DevIntelHostValue { data: [0u8; 128] }
++    let n: u64 = 4u64
++    let rc = dev_intel_sysctl("sysctl.proc_translated", mut val, mut n)
++    if !dev_intel_translation_ok(rc, n, val) { return false }
++    let vendor = dev_intel_host_string("machdep.cpu.vendor") ?? return false
++    let version = dev_intel_host_string("kern.osproductversion") ?? return false
++    dev_intel_platform_ok(vendor, version)
++}
++
++priv fn dev_macx64_request(purpose: blood.drive_core.EmitPurpose, target: str, opts: ConductBuildOptions, strict: bool, raw: str) -> bool {
++    if !(compiler.target_from_triple(target) is .Some(.X86_64MacOs)) || opts.symbols ||
++       !(opts.locate is .Off) || !(opts.kind is .Executable) || opts.state_abi is .Some(_) ||
++       opts.emit_header is .Some(_) || opts.sanitizer.is_enabled() || opts.rt_prefix != "" { return false }
++    // Test is offered only by the separate K2 selected-test planner after it resolved a typed host.
++    if purpose is .Test { return opts.dev_backend is .Some(.MacX64) }
++    if !(purpose is .Dev) || !strict { return false }
++    if opts.dev_backend is .Some(backend) { return backend is .MacX64 || backend is .X64 }
++    raw.trim() == "" || dev_backend_of(raw) is .Some(.X64)
++}
++
++/// Used by the build driver's CloseTarget and the emitter's actual selection.
++pub fn dev_macx64_candidate(purpose: blood.drive_core.EmitPurpose, target: str, opts: ConductBuildOptions, strict: bool) -> bool needs { std.os.Libc } {
++    if !(compiler.target_from_triple(target) is .Some(.X86_64MacOs)) { return false }
++    dev_macx64_request(purpose, target, opts, strict, blood.drive_core.env_text("BLOOD_DEV_BACKEND")) &&
++        dev_macx64_experimental_host()
++}
+diff --git a/compiler/emit/dev/intel_dispatch_tests.blood b/compiler/emit/dev/intel_dispatch_tests.blood
+new file mode 100644
+--- /dev/null
++++ b/compiler/emit/dev/intel_dispatch_tests.blood
+@@ -0,0 +1,67 @@
++namespace blood.emit;
++
++test "Intel direct acceptance gate rejects translated, missing evidence and old systems" {
++    let z = DevIntelHostValue { data: [0u8; 128] }
++    assert dev_intel_translation_ok(std.os.ENOENT, 4, z)
++    assert dev_intel_translation_ok(0, 4, z)
++    assert !dev_intel_translation_ok(std.os.EPERM, 4, z)
++    assert !dev_intel_translation_ok(0, 0, z)
++    assert !dev_intel_translation_ok(0, 8, z)
++    z.data[0] = 1
++    assert !dev_intel_translation_ok(0, 4, z)
++    assert dev_intel_platform_ok("GenuineIntel", "14.0")
++    assert dev_intel_platform_ok("GenuineIntel", "26.7.3")
++    for v in ["", " 14", "13.6.9", "14x.1", ".14", "14.", "1400.0", "14.x", "14..0", "14.0.0.0"] {
++        assert !dev_intel_platform_ok("GenuineIntel", v)
++    }
++    assert !dev_intel_platform_ok("Apple", "14.0")
++}
++
++test "Intel direct acceptance requires the exact strict Program or a typed selected Test" {
++    let t: str = "x86_64-apple-darwin"
++    let o = ConductBuildOptions {}
++    assert dev_macx64_request(.Dev, t, o, true, "x64")
++    assert dev_macx64_request(.Dev, t, o, true, " X64 ")
++    assert dev_macx64_request(.Dev, t, o, true, "")
++    for raw in ["llvm", "native", "arm64", "x664", "macos-x64"] { assert !dev_macx64_request(.Dev, t, o, true, raw) }
++    assert !dev_macx64_request(.Dev, t, o, false, "x64")
++    assert !dev_macx64_request(.Release, t, o, true, "x64")
++    assert !dev_macx64_request(.Test, t, o, true, "x64")
++    assert !dev_macx64_request(.Dev, "x86_64-unknown-linux-gnu", o, true, "x64")
++    assert !dev_macx64_request(.Dev, "aarch64-apple-darwin", o, true, "x64")
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { symbols:true }, true, "x64")
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { kind:.Dylib }, true, "x64")
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { emit_header:.Some("x.h") }, true, "x64")
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { rt_prefix:"other" }, true, "x64")
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { dev_backend:.Some(.Llvm) }, true, "x64")
++    assert !dev_macx64_request(.Test, t, ConductBuildOptions { dev_backend:.Some(.X64) }, true, "x64")
++    assert dev_macx64_request(.Test, t, ConductBuildOptions { dev_backend:.Some(.MacX64) }, false, "x64")
++}
++
++test "Intel direct acceptance test backend keeps explicit LLVM VM and foreign ELF choices separate" {
++    let i = AutoDevInputs { direct_host:.Some(.MacX64) }
++    assert dev_test_auto_backend_pick(i) == .Direct(.MacX64)
++    assert dev_test_auto_backend_pick(AutoDevInputs { raw_backend:"x64", ..i.clone() }) == .Direct(.MacX64)
++    assert dev_test_auto_backend_pick(AutoDevInputs { raw_backend:"x64", jit_off:true, ..i.clone() }) == .Direct(.MacX64)
++    assert dev_test_auto_backend_pick(AutoDevInputs { jit_off:true, ..i.clone() }) == .Direct(.MacX64)
++    assert dev_test_auto_backend_pick(AutoDevInputs { raw_backend:"llvm", ..i.clone() }) == .Llvm
++    assert dev_test_auto_backend_pick(AutoDevInputs { raw_backend:"native", ..i.clone() }) == .Llvm
++    assert dev_test_auto_backend_pick(AutoDevInputs { raw_backend:"x64", vm_lane:true, ..i.clone() }) == .Llvm
++    assert dev_test_auto_backend_pick(AutoDevInputs { vm_lane:true, ..i.clone() }) == .Llvm
++    assert dev_test_auto_backend_pick(AutoDevInputs { raw_backend:"x664", ..i.clone() }) == .Invalid("x664")
++    assert dev_test_auto_backend_pick(AutoDevInputs { raw_backend:"x64" }) == .Direct(.X64)
++    assert dev_test_auto_backend_pick(AutoDevInputs { raw_backend:"x64", jit_off:true }) == .Llvm
++}
++
++test "Intel direct acceptance emitter declines a foreign host before publication" {
++    if std.os.target() is .MacOs && std.os.host_arch_raw() is .Some(.X86_64) { return }
++    provide { std.os.Libc } {
++        assert !dev_macx64_experimental_host()
++        let t: str = "x86_64-apple-darwin"
++        let opts = ConductBuildOptions { target:t.clone(), objs_dir:"deliberately-unused", dev_backend:.Some(.MacX64) }
++        assert !dev_macx64_candidate(.Dev, t, opts, true)
++        assert (try dev_image_backend(.Dev, t, opts, true)) is .Err(_)
++        assert !dev_macx64_candidate(.Test, t, opts, true)
++        assert (try dev_image_backend(.Test, t, opts, true)) is .Err(_)
++    }
++}
+diff --git a/compiler/emit/dev/selection.blood b/compiler/emit/dev/selection.blood
+--- a/compiler/emit/dev/selection.blood
++++ b/compiler/emit/dev/selection.blood
+@@ -1088,6 +1088,7 @@
+ priv fn dev_image_backend(purpose: blood.drive_core.EmitPurpose, req_target: str, opts: ConductBuildOptions, strict: bool) -> Option<DevBackend> needs { std.os.Libc } fails { EmitFault } {
+     let backend: DevBackend = if dev_x64_candidate(purpose, req_target, opts) { .X64 }
+         else if dev_arm64_candidate(purpose, req_target, opts) { .Arm64 }
++        else if dev_macx64_candidate(purpose, req_target, opts, strict) { .MacX64 }
+         else { let _ = selection_decline_published("target", strict)?; return .None }
+     if backend is .X64 && dev_has_native(opts) { let _ = selection_decline_published("package native inputs", strict)?; return .None }
+     if opts.target != req_target || opts.objs_dir == "" { let _ = selection_decline_published("target or object cache", strict)?; return .None }
+diff --git a/compiler/emit/native/dev.blood b/compiler/emit/native/dev.blood
+--- a/compiler/emit/native/dev.blood
++++ b/compiler/emit/native/dev.blood
+@@ -65,7 +65,8 @@
+     let jit_off = blood.drive_core.env_text("BLOOD_DEV_JIT") == "0"
+     let lane = provide { std.sys.SystemEnv } { std.sys.env_knob("TEST_VM") } ?? ""
+     let host = provide { std.sys.SystemEnv } { std.os.host_arch() }
+-    let direct_host = dev_test_direct_host_for(std.os.target(), host == .Some(.Aarch64))
++    let direct_host: Option<DevBackend> = if dev_macx64_experimental_host() { .Some(.MacX64) }
++        else { dev_test_direct_host_for(std.os.target(), host == .Some(.Aarch64)) }
+     dev_test_auto_backend_pick(AutoDevInputs { raw_backend: raw, jit_off, vm_lane: lane != "" && lane != "0", direct_host })
+ }
+ 
+@@ -85,12 +86,20 @@
+     if raw != "" {
+         if dev_backend_of(raw) is .Some(backend) {
+             if backend is .Llvm { return .Llvm }
++            if backend is .X64 && inp.direct_host is .Some(.MacX64) {
++                if inp.vm_lane { return .Llvm }
++                return .Direct(.MacX64)
++            }
+             if inp.jit_off && backend is .X64 { return .Llvm }
+             return .Direct(backend)
+         }
+         return .Invalid(raw)
+     }
+-    if inp.jit_off || inp.vm_lane { return .Llvm }
++    if inp.vm_lane { return .Llvm }
++    // The Intel test driver distinguishes signed execution from JIT. JIT=0
++    // must not relabel an LLVM executable as the signed direct fallback.
++    if inp.direct_host is .Some(.MacX64) { return .Direct(.MacX64) }
++    if inp.jit_off { return .Llvm }
+     if inp.direct_host is .Some(host) { return .Direct(host) }
+     .Llvm
+ }

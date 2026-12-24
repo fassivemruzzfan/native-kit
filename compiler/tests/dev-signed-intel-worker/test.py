@@ -19,6 +19,11 @@ def load_publisher(path):
 def stage(source,work,publisher):
     load_publisher(publisher).stage(source,work)
     fixture=work/'compiler/fixture'
+    # The originating helper also stages unrelated K2-cache tests. The worker
+    # deliberately excludes those: new cache-only enum branches are not a JIT dependency.
+    for name in ('emit_dev_intel_index','emit_dev_intel_index_tests'):
+        q=fixture/(name+'.blood')
+        if q.is_file():q.unlink()
     fbs=work/'binfmt/src'
     (fbs/'constants.blood').unlink()
     for name in ('endian','macho64','codesign'):

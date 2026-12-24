@@ -21,7 +21,7 @@ trap 'chmod -R u+rwX "$root" 2>/dev/null || :; rm -rf "$root"' EXIT
 mkdir -p "$root/app/src" "$root/home"
 cd "$root/app"
 export HOME="$root/home" LC_ALL=C BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=generic BLOOD_OBJ_CACHE=0
-unset BLOOD_STD_STORE B2_STD_STORE BLOOD_DB B2_DB BLOOD_DEV_BACKEND BLOOD_DEV_STRICT BLOOD_DEV_STATS BLOOD_DEV_JIT BLOOD_DEV_STANDALONE
+unset BLOOD_EXPERIMENTAL_MACX64_DIRECT BLOOD_STD_STORE B2_STD_STORE BLOOD_DB B2_DB BLOOD_DEV_BACKEND BLOOD_DEV_STRICT BLOOD_DEV_STATS BLOOD_DEV_JIT BLOOD_DEV_STANDALONE
 printf '%s\n' 'Package { name: "app", src: "src", entry: "app.main", batches: [Batch { name: "app", include: ["src/"] }] }' > package.blood
 source_value() { printf 'namespace app;\npub fn main() -> u8 { %s }\n' "$1" > src/main.blood; }
 run_for() {
