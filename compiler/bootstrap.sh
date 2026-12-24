@@ -196,6 +196,8 @@ case "$1" in
             "compiler/llvm/crash_trace_tests.blood|x86 native crash ABI reads live signal frame" \
             "compiler/llvm/crash_altstack_registration_tests.blood|failed pthread altstack registration preserves" \
             "compiler/llvm/cdylib_trap_abi_tests.blood|Darwin embedded thread-exit hook runs before the thread-locals are freed" \
+            "compiler/llvm/signal_safe_tests.blood|a signal_safe @c_fn lowers" \
+            "compiler/llvm/llvm_preempt_tests.blood|preempt_llvm: hoisted safepoint" \
             "std/rt/futex_tests.blood|rt_futex: live Darwin os_sync_wait_on_address_with_timeout outcomes and wake" \
             "std/sync/atomic_tests.blood|park_u32, wake_one_u32, and wake_all_u32 stress across threads"; do
             file=${spec%%|*}

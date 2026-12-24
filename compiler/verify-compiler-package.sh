@@ -35,4 +35,6 @@ cd "$tmp/empty"
 "$st/blood-dev" --help >/dev/null
 sh "$src/tools/check-packaged-std.sh" "$st/blood"
 sh "$src/tools/smoke-real-pkg.sh" "$st/blood" "$src/pkg/toml"
+BLOOD="$st/blood" bash "$here/test-compiler-modes.sh"
+BLOOD="$st/blood" bash "$here/test-dev-backends.sh"
 printf 'PASS: extracted compiler release, std-store, upstream release payload and TOML test suite\n'

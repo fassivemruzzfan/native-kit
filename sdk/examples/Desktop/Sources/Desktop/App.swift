@@ -1,6 +1,7 @@
 import AppKit
 import BloodNativeKit
 import SwiftUI
+import WebKit
 
 @main
 @MainActor
@@ -45,6 +46,12 @@ final class Desktop: NSObject, NSWindowDelegate {
         let tools = try NativeKit.tools()
         precondition(tools.contains { $0["name"] as? String == "film_frames" })
         precondition(tab.view?.superview === window.contentView)
+        // Category-only Objective-C methods can silently disappear from a static link.
+        // Exercise one unique selector from each of BNKTab(Files) and BNKTab(Network).
+        let files = NSSelectorFromString("webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:")
+        let network = NSSelectorFromString("webView:decidePolicyForNavigationAction:decisionHandler:")
+        precondition(tab.view?.uiDelegate?.responds(to: files) == true, "Files delegate category missing")
+        precondition(tab.view?.navigationDelegate?.responds(to: network) == true, "Network delegate category missing")
         let result = try tab.call("preview_evaluate", ["expression": "6 * 7"])
         precondition(result["value"] as? Int == 42)
         let png = try tab.capturePNG()

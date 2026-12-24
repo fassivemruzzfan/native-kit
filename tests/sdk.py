@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -85,13 +87,25 @@ def main():
         assert documented == names, documented ^ names
         run(package, 'clang', '-Wall', '-Wextra', '-Werror', 'examples/catalog.c',
             '-Iinclude', '-Llib', '-lbnk', '-Wl,-rpath,@loader_path/lib', '-o', 'catalog')
+        intel = platform.machine() == 'x86_64'
+        checker = Path(__file__).resolve().parents[1] / 'compiler/verify_sdk_package.py'
+        if intel:
+            run(package, sys.executable, checker, '--package', package)
+            run(package, sys.executable, checker, '--dynamic-client', package / 'catalog')
         assert json.loads(run(package, './catalog')) == catalog
         output = tmp / 'web capture.png'
         with site(public) as url:
             check_python(package, url, output, catalog)
             rustc = os.environ.get('RUSTC', str(Path.home() / '.cargo/bin/rustc'))
-            run(package, rustc, '--edition', '2021', 'examples/embed.rs', '-L', 'lib',
+            found = shutil.which(rustc)
+            if not found:
+                raise FileNotFoundError(f'Rust compiler not executable: {rustc}')
+            # Resolve against the caller's environment, not the extracted package.
+            # Do not dereference rustup's rustc symlink: it dispatches by argv[0].
+            run(package, os.path.abspath(found), '--edition', '2021', 'examples/embed.rs', '-L', 'lib',
                 '-C', 'link-arg=-Wl,-rpath,@loader_path/lib', '-o', 'embed')
+            if intel:
+                run(package, sys.executable, checker, '--dynamic-client', package / 'embed')
             assert 'closed' in run(package, './embed', url)
         check_mcp(package, catalog, output)
         node = """
@@ -108,6 +122,10 @@ def main():
         desktop = run(package, 'swift', 'run', '--package-path', 'examples/Desktop',
                       '-c', 'release', 'Desktop', '--check')
         assert 'Desktop embedding passed' in desktop
+        if intel:
+            out = run(package, 'swift', 'build', '--package-path', 'examples/Desktop',
+                      '-c', 'release', '--show-bin-path').strip()
+            run(package, sys.executable, checker, '--static-client', Path(out) / 'Desktop')
         print(desktop.strip())
 
 

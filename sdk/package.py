@@ -29,6 +29,13 @@ def check_arch(path):
 
 
 def build_swift(package, work):
+    # A caller may pass a PATH name or a relative install path. The compiler runs
+    # from the staging directory, not the checkout. Preserve argv[0] for wrappers.
+    blood = os.environ.get('BLOOD', str(Path.home() / '.local/bin/blood'))
+    found = shutil.which(blood)
+    if not found:
+        raise FileNotFoundError(f'Blood compiler not executable: {blood}')
+    blood = os.path.abspath(found)
     # Blood 0.0.19 rejects final-link flags when producing a static archive.
     # Transfer the runtime's libraries to the Clang module in a private copy.
     for folder in ('contract', 'web', 'media', 'registry', 'runtime', 'cli', 'cabi'):
@@ -50,7 +57,7 @@ def build_swift(package, work):
     headers = library.parent / 'Headers'
     headers.mkdir(parents=True)
     header = headers / 'bnk.h'
-    subprocess.run([os.environ.get('BLOOD', str(Path.home() / '.local/bin/blood')), 'build', 'kit.cabi',
+    subprocess.run([blood, 'build', 'kit.cabi',
                     '--release', '--emit', 'staticlib', '--emit-header', header, '-o', library], cwd=work, check=True)
     check_arch(library)
     if header.read_bytes() != (BUILD / 'bnk.h').read_bytes():
@@ -119,6 +126,9 @@ def assemble(package, work):
         shutil.copy2(source, path)
     shutil.copytree(SDK / 'examples', package / 'examples', dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('.build', '.swiftpm', '__pycache__', '.DS_Store'))
+    if ARCH == 'x86_64':
+        # Never publish a newer-macOS artifact merely because it runs on the build Mac.
+        subprocess.run([sys.executable, ROOT / 'compiler/verify_sdk_package.py', '--package', package], check=True)
     catalog = json.loads(subprocess.check_output([package / 'bin/bnk', 'list']))
     (package / 'lib/index.d.mts').write_text(declarations(catalog))
     (package / 'tools.json').write_text(json.dumps(catalog, indent=2) + '\n')

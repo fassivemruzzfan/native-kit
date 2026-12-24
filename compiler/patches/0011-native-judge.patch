@@ -1,0 +1,42 @@
+diff --git a/compiler/llvm/llvm_preempt_tests.blood b/compiler/llvm/llvm_preempt_tests.blood
+index 63ec6cc..cef5a66 100644
+--- a/compiler/llvm/llvm_preempt_tests.blood
++++ b/compiler/llvm/llvm_preempt_tests.blood
+@@ -31,8 +31,9 @@ test "preempt_llvm: eligibility gates target, steps, signal_safe, export_name, u
+ }
+ 
+ test "preempt_llvm: hoisted safepoint passes clang -x ir -O2 -c on 512B/256B TLS and triggers poll cleanly" {
+-    let target = if std.os.linux() { LlvmTarget.X86_64Linux } else { LlvmTarget.Aarch64MacOs }
+-    let triple = if std.os.linux() { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
++    let host = blood.drive_core.physical_host_target()
++    let target = host.llvm_target()
++    let triple = host.triple()
+     let f = BirFunction {
+         counted: Option.None, def: 1u32, always_inline: false, budget: Option.None, overflow: Option.None,
+         params: [], return_type: 0u32, slots: [], reg_types: [], blocks: [],
+diff --git a/compiler/llvm/signal_safe_tests.blood b/compiler/llvm/signal_safe_tests.blood
+index 0ffb604..88ea4e8 100644
+--- a/compiler/llvm/signal_safe_tests.blood
++++ b/compiler/llvm/signal_safe_tests.blood
+@@ -35,7 +35,7 @@ priv fn sigsafe_wire(safe: bool) -> BirWire {
+     f.export_name = Option<str>.Some("demo_on_sig")
+     f.signal_safe = safe
+     m.functions = [BirFunctionEntry { def: 0, function: f }]
+-    BirWire { target: if std.os.linux() { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }, entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option.None }
++    BirWire { target: ir_judge_host_target(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option.None }
+ }
+ 
+ test "a signal_safe @c_fn lowers its checked add and its assert to @llvm.trap(), and its entry to a hidden bare call" {
+@@ -55,7 +55,11 @@ test "a signal_safe @c_fn lowers its checked add and its assert to @llvm.trap(),
+     provide { std.os.Libc } {
+         let cc = ir_judge_cc()
+         assert cc != ""
+-        ir_judge(cc, "signal_safe_traps", safe_ir)?
++        // Unit text omits its triple. Assemble *both* callback modes for the process that would
++        // load them: the ordinary wrapper also exercises target-specific trap-site relocations.
++        let triple = "target triple = \"${ir_judge_host_target()}\"\n"
++        ir_judge(cc, "signal_safe_traps", "$triple$safe_ir")?
++        ir_judge(cc, "ordinary_callback_traps", "$triple$plain_ir")?
+     }
+ }
+ 

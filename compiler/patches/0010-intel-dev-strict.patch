@@ -1,0 +1,12 @@
+--- a/compiler/drive/qv2/artifacts.blood
++++ b/compiler/drive/qv2/artifacts.blood
+@@ -1048,6 +1048,9 @@
+     let native = !cold_oracle && !(env.cmd is .Build { strip_blame: true, .. }) && qv2_native(env.cmd, triple)
+     let no_fallback = env.cmd is .Build { no_fallback: true, .. }
+     if no_fallback && !native {
++        if compiler.target_from_triple(triple) is .Some(.X86_64MacOs) {
++            fail HostRefusal { text: "direct dev images are unavailable on Intel macOS (--no-fallback): omit --no-fallback to build with the LLVM backend" }
++        }
+         fail HostRefusal { text: "native dev backend refused for this build (--no-fallback): target $triple, selected build flags, cold-oracle mode, or BLOOD_DEV_BACKEND require the LLVM backend" }
+     }
+     for ri in 0..env.roots.len() {

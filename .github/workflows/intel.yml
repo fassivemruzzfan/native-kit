@@ -163,6 +163,7 @@ jobs:
       - name: Run complete upstream native-kit build, test and package gates
         run: |
           set -euo pipefail
+          python3 -B compiler/test_verify_sdk_package.py -v
           make verify BLOOD="$BLOOD" RUSTC="$(command -v rustc)"
           bash compiler/verify-macho.sh build/bnk build/libbnk.dylib build/bnk.node \
             dist/BloodNativeKit/CBloodNativeKit.xcframework/macos-x86_64/libCBloodNativeKit.a

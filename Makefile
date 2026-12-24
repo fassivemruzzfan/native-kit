@@ -1,4 +1,5 @@
 BLOOD ?= $(HOME)/.local/bin/blood
+export BLOOD RUSTC
 MACOSX_DEPLOYMENT_TARGET ?= 14.0
 export MACOSX_DEPLOYMENT_TARGET
 ifeq ($(shell uname -m),x86_64)
@@ -8,17 +9,17 @@ endif
 .PHONY: all check test bench clean
 all:
 	mkdir -p build
-	$(BLOOD) build cli.main --release -o build/bnk
-	$(BLOOD) build kit.cabi --release --emit cdylib --emit-header build/bnk.h -o build/libbnk.dylib
+	"$$BLOOD" build cli.main --release -o build/bnk
+	"$$BLOOD" build kit.cabi --release --emit cdylib --emit-header build/bnk.h -o build/libbnk.dylib
 check:
-	$(BLOOD) check
-	$(BLOOD) lint
+	"$$BLOOD" check
+	"$$BLOOD" lint
 test: adapters check test-media
 	clang -fobjc-arc -Wall -Wextra -Werror tests/background.m -framework AppKit -framework CoreGraphics -o build/background
-	BLOOD_NO_VERDICT_CACHE=1 $(BLOOD) test --release --all-reaching
+	BLOOD_NO_VERDICT_CACHE=1 "$$BLOOD" test --release --all-reaching
 	python3 tests/integration.py
 bench: all
-	BLOOD="$(BLOOD)" python3 bench/run.py
+	python3 bench/run.py
 clean:
 	rm -rf build
 
@@ -27,14 +28,15 @@ NODE_INCLUDE ?= $(shell node -p 'require("path").resolve(process.execPath,"../..
 LINK = -Ibuild -Lbuild -lbnk -Wl,-rpath,@loader_path
 .PHONY: adapters package verify
 package: adapters
-	BLOOD="$(BLOOD)" python3 sdk/package.py
+	python3 sdk/package.py
 verify: test package
 
+adapters: export BNK_NODE_INCLUDE = $(NODE_INCLUDE)
 adapters: all
 	clang -Wall -Wextra -Werror tests/abi.c $(LINK) -o build/abi
-	clang -Wall -Wextra -Werror -bundle -undefined dynamic_lookup -I$(NODE_INCLUDE) examples/node.c $(LINK) -o build/bnk.node
+	clang -Wall -Wextra -Werror -bundle -undefined dynamic_lookup "-I$$BNK_NODE_INCLUDE" examples/node.c $(LINK) -o build/bnk.node
 	cp sdk/node/index.mjs build/index.mjs
-	$(RUSTC) --edition 2021 -Dwarnings examples/embed.rs -L build -C link-arg=-Wl,-rpath,@loader_path -o build/embed
+	"$$RUSTC" --edition 2021 -Dwarnings examples/embed.rs -L build -C link-arg=-Wl,-rpath,@loader_path -o build/embed
 
 # Independent of the Blood bootstrap, WebKit, a GPU and a logged-in GUI.
 .PHONY: test-media test-media-intel

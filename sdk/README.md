@@ -1,6 +1,6 @@
 # Blood Native Kit SDK
 
-Use the extracted `BloodNativeKit` folder on the matching Mac architecture (arm64 or x86_64), macOS 14+. The SDK includes its runtime. Consumers need no Blood compiler. WebKit requires a logged-in desktop session, including for offscreen capture. In the source repo, run `make package` and change into `dist/BloodNativeKit` before trying the commands below.
+Use the extracted `BloodNativeKit` folder for the matching Mac architecture. Intel (x86_64) targets macOS 14.0 and later; the pinned compiler retains the upstream macOS 15.0 default for Apple Silicon (arm64). The SDK includes its runtime. Consumers need no Blood compiler. WebKit requires a logged-in desktop session, including for offscreen capture. In the source repo, run `make package` and change into `dist/BloodNativeKit` before trying the commands below.
 
 | Host | Entry point | Lifetime |
 | --- | --- | --- |
@@ -39,7 +39,7 @@ Send `{"v":2,"id":7,"name":"preview_status","arguments":{"tabId":"demo"}}`. Read
 
 ## Desktop in Swift
 
-Use **Add Local** in Xcode and select the extracted folder. In SwiftPM, add `.package(path: "../BloodNativeKit")` to the app's dependencies and `.product(name: "BloodNativeKit", package: "BloodNativeKit")` to its target. Use macOS 14 or later. The included static XCFramework links Apple frameworks and system zlib automatically.
+Use **Add Local** in Xcode and select the extracted folder. In SwiftPM, add `.package(path: "../BloodNativeKit")` to the app's dependencies and `.product(name: "BloodNativeKit", package: "BloodNativeKit")` to its target. Set the deployment target for the architecture as described above. The included static XCFramework links Apple frameworks and system zlib automatically.
 
 ```swift
 import AppKit
