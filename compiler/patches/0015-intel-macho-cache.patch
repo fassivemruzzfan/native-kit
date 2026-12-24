@@ -1,0 +1,342 @@
+diff --git a/compiler/dev_arm64/intel_receipt.blood b/compiler/dev_arm64/intel_receipt.blood
+new file mode 100644
+index 0000000..1196217
+--- /dev/null
++++ b/compiler/dev_arm64/intel_receipt.blood
+@@ -0,0 +1,12 @@
++/// Views of a compiler-published Intel Mach-O image. Keep the underlying
++/// Arm64-compatible layout private: opening a stream is never permission
++/// to send its contents to the ARM execution worker.
++namespace blood.dev_arm64;
++
++pub fn IntelMachImage.provider_dir(img: IntelMachImage) -> str { img.inner.imports.rpath.clone() }
++
++pub fn IntelMachImage.receipt_ready(img: IntelMachImage) -> bool {
++    if (try intel_image_format(img)).is_err() { return false }
++    img.inner.inode != 0 && img.inner.mach.size > 0 && !img.inner.path.is_empty()
++        && normalize_worker_rpath(img.inner.imports.rpath) == .Some(img.inner.imports.rpath.clone())
++}
+diff --git a/compiler/emit/dev/index.blood b/compiler/emit/dev/index.blood
+index b71e611..2f850c1 100644
+--- a/compiler/emit/dev/index.blood
++++ b/compiler/emit/dev/index.blood
+@@ -58,6 +58,7 @@ pub struct DevStream {
+     /// True when this Linux x64 executable stream carries a Layer 1 runtime ref so direct
+     /// dynamic PIE emission can proceed without probing `clang` or `ld.lld`.
+     no_cc_layer1: bool = false
++    priv intel_macho: bool = false
+ }
+ 
+ priv fn dev_generation(path: str) -> Option<ToolGeneration> needs { std.os.Libc } {
+@@ -182,15 +183,16 @@ priv fn dev_stream_for<R: bind.Pack, S: bind.Pack>(roots: R, purpose: blood.driv
+     // Mutable package inputs require the native planner. Keep these builds
+     // eligible for direct emission but never skip its input validation.
+     if opts.objs_dir == "" || dev_has_native(opts) { return .None }
+-    let x64 = compiler.target_from_triple(opts.target) is .Some(.X86_64Linux)
+-    let root = if x64 { "${opts.objs_dir}/dev-x64/streams" } else { "${opts.objs_dir}/dev-arm64/streams" }
++    let abi = dev_cache_abi(compiler.target_from_triple(opts.target)) ?? return .None
++    let x64 = abi is .LinuxElf
++    let root = "${opts.objs_dir}/${dev_cache_dir_tag(abi)}"
+     std.os.mkdir_all(root) ?? return .None
+     let dir = provide { std.sys.SystemFs } { std.sys.Fs.resolve(root) ?? return .None }
+     let testing = purpose is .Test
+     let out = if testing { output.clone() } else { dev_canonical_output_path(output) ?? return .None }
+     let slot = blood.codec.pack(cd_purpose_digest(purpose))
+     if testing { bind.Pack.pack(roots, mut slot.items) } else { bind.Pack.pack(out, mut slot.items) }
+-    let key = blood.digest(if x64 { "b2.x64.stream.v1" } else { "b2.arm64.stream.v1" }, slot.view_of())
++    let key = blood.digest(dev_cache_stream_domain(abi), slot.view_of())
+     let base = "$dir/${key.hex()}"
+     let path = if testing { "$base.bin" } else { out }
+     let req = blood.codec.pack(key)
+@@ -219,7 +221,7 @@ priv fn dev_stream_for<R: bind.Pack, S: bind.Pack>(roots: R, purpose: blood.driv
+     }
+     bind.Pack.pack(opts.host_cache, mut req.items)
+     bind.Pack.pack(opts.host_cache_access is .ReadOnly, mut req.items)
+-    bind.Pack.pack(dev_provider_cache_dir(x64, opts.objs_dir, opts.host_cache, opts.host_cache_access), mut req.items)
++    bind.Pack.pack(dev_provider_cache_dir(x64, opts.objs_dir, opts.host_cache, opts.host_cache_access, abi is .IntelMach), mut req.items)
+     if x64 { bind.Pack.pack(opts.std_dev_runtime, mut req.items) }
+     let (standalone, no_cc_layer1) = dev_x64_no_cc_modes(allow_standalone, x64, purpose, output, opts.std_dev_runtime is .Some(_))
+     bind.Pack.pack(standalone, mut req.items)
+@@ -235,12 +237,12 @@ priv fn dev_stream_for<R: bind.Pack, S: bind.Pack>(roots: R, purpose: blood.driv
+             bind.Pack.pack(tools, mut req.items)
+         }
+     }
+-    if x64 { return .Some(DevStream { base, testing, path, request: blood.digest("b2.x64.image.v1", req.view_of()), standalone, no_cc_layer1 }) }
++    if x64 { return .Some(DevStream { base, testing, path, request: blood.digest(dev_cache_image_domain(abi), req.view_of()), standalone, no_cc_layer1 }) }
+     // Track the platform's selected toolchain without launching xcrun on
+     // the fast path. The resolved clang itself is sealed at provisioning.
+     let selected: Option<ToolGeneration> = try { .Some(tool_generation(std.os.lstat("/var/db/xcode_select_link")?)) } catch { std.os.Errno { .. } => Option<ToolGeneration>.None }
+     bind.Pack.pack(selected, mut req.items)
+-    .Some(DevStream { base, testing, path, request: blood.digest(DEV_INDEX_SCHEMA, req.view_of()) })
++    .Some(DevStream { base, testing, path, request: blood.digest(dev_cache_image_domain(abi), req.view_of()), intel_macho: abi is .IntelMach })
+ }
+ 
+ pub fn dev_lock(stream: DevStream) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+@@ -275,6 +277,7 @@ priv fn dev_receipt(stream: DevStream) -> Option<DevReceipt> needs { std.os.Libc
+ /// Caller holds dev_lock from open (or cold build) through commit. Use a
+ /// distinct request stamp for each toolchain, target and payload schema.
+ pub fn dev_open<T: bind.Pack>(stream: DevStream) -> Option<(DevReceipt, DevIndex<T>)> needs { std.os.Libc } {
++    if stream.intel_macho { return .None }
+     let receipt = dev_receipt(stream) ?? return .None
+     let data = dev_read("${stream.base}.index") ?? return .None
+     if dev_index_digest(data.view_of()) != receipt.index { return .None }
+@@ -297,6 +300,7 @@ priv fn dev_test_key(request: blood.Hash, head: blood.Hash, metadata: blood.Hash
+ /// and receipt replacement leaves the old inode or one of the two digests
+ /// disagreeing. Readers never join the two generations.
+ pub fn dev_commit<T: bind.Pack>(stream: DevStream, index: DevIndex<T>, tool: str, metadata: Option<Vec<u8>>, parent: Option<blood.Hash>) -> Option<blood.Hash> needs { std.os.Libc } {
++    if stream.intel_macho { return .None }
+     let executable = dev_generation(stream.path) ?? return .None
+     if executable.ino != index.image.inode || executable.len != index.image.mach.size || index.image.path != stream.path { return .None }
+     let provider = "${index.image.imports.rpath}/${blood.dev_arm64.DEV_DYLIB}"
+@@ -547,6 +551,7 @@ priv fn dev_hot_seal_current(stream: DevStream, seal: DevSeal) -> bool needs { s
+ }
+ 
+ priv fn dev_hot_open(stream: DevStream) -> Option<(DevHot, DevSnapshot)> needs { std.os.Libc } {
++    if stream.intel_macho { return .None }
+     let base = "${stream.base}.k2"
+     let receipt = dev_read("$base.receipt") ?? return .None
+     let (seal, check) = blood.codec.unpack_bytes<(DevSeal, blood.Hash)>(receipt.view_of()) ?? return .None
+@@ -565,6 +570,7 @@ priv fn dev_hot_open(stream: DevStream) -> Option<(DevHot, DevSnapshot)> needs {
+ }
+ 
+ priv fn dev_hot_seal(stream: DevStream, idx: DevSnapshot, move seal: DevSeal, bytes: [u8]) -> bool needs { std.os.Libc } {
++    if stream.intel_macho { return false }
+     let base = "${stream.base}.k2"
+     if !dev_hot_current(base, seal) { return false }
+     if idx.image is .Arm64(img) {
+@@ -636,6 +642,7 @@ pub fn dev_capture_provider_tool(is_x64: bool, clang: str, target: str) -> Optio
+ /// before the final receipt rename, the receipt carries `pinned`.
+ priv fn dev_hot_create_with(stream: Option<DevStream>, idx: DevSnapshot, clang: str, move pinned: Option<DevProviderTool>) -> bool needs { std.os.Libc } {
+     let .Some(st) = stream else { return false }
++    if st.intel_macho { return false }
+     let base = "${st.base}.k2"
+     let standalone = idx.standalone_entry is .Some
+     let dynamic = idx.dynamic is .Some
+@@ -751,6 +758,7 @@ priv fn dev_hot_deps_fit(hot: DevHot, dir: DevDirectory, changes: Vec<DevChange>
+ /// still the one we decoded. Never follow or modify a linked file. An
+ /// interrupted write can only invalidate the old seal, never create a hit.
+ priv fn dev_hot_patch(stream: DevStream, idx: DevSnapshot, move hot: DevHot, changes: Vec<DevChange>) -> Option<u64> needs { std.os.Libc } {
++    if stream.intel_macho { return .None }
+     if changes.len() == 0 { return .Some(0) }
+     if !dev_hot_deps_fit(hot, idx.directory, changes) { return .None }
+     let path = "${stream.base}.k2.hot"
+diff --git a/compiler/emit/dev/intel_index.blood b/compiler/emit/dev/intel_index.blood
+new file mode 100644
+index 0000000..37c1861
+--- /dev/null
++++ b/compiler/emit/dev/intel_index.blood
+@@ -0,0 +1,125 @@
++/// Do not share a stream directory, index decoder, or provider generation
++/// between two different meanings of "x64". Intel Mach-O, Linux ELF, and
++/// Apple Silicon keep distinct identities even for the exact same -o path.
++namespace blood.emit;
++
++@derive(Eq,Copy)
++enum DevCacheAbi { ArmMach, IntelMach, LinuxElf }
++
++priv fn dev_cache_abi(on: Option<compiler.LlvmTarget>) -> Option<DevCacheAbi> {
++    match on {
++        .Some(.Aarch64MacOs) => .Some(.ArmMach)
++        .Some(.X86_64MacOs) => .Some(.IntelMach)
++        .Some(.X86_64Linux) => .Some(.LinuxElf)
++        _ => .None
++    }
++}
++priv fn dev_cache_dir_tag(a: DevCacheAbi) -> str {
++    match a { .ArmMach => "dev-arm64/streams", .LinuxElf => "dev-x64/streams", .IntelMach => "dev-macos-x64/streams" }
++}
++priv fn dev_cache_stream_domain(a: DevCacheAbi) -> str {
++    match a { .ArmMach => "b2.arm64.stream.v1", .LinuxElf => "b2.x64.stream.v1", .IntelMach => "b2.macos-x64.stream.v1" }
++}
++priv fn dev_cache_image_domain(a: DevCacheAbi) -> str {
++    match a { .ArmMach => DEV_INDEX_SCHEMA, .LinuxElf => "b2.x64.image.v1", .IntelMach => "b2.macos-x64.image.v1" }
++}
++
++/// Planner-specific data belongs in state, including a directory if needed.
++/// This is a complete index (not an arm64/x64 split-hot stream). A later K2
++/// adapter can choose it without guessing the CPU from the executable path.
++@derive(bind.Pack)
++pub struct DevIntelIndex<T> {
++    image: blood.dev_arm64.IntelMachImage
++    version: DevVersion
++    state: T
++}
++
++/// Capture immediately after the actual Intel provider is provisioned and
++/// before image publication. Never reseal old code under a replaced tool or
++/// dylib merely because the replacement has the same path or length.
++@derive(bind.Pack,Eq)
++pub struct DevIntelPin {
++    priv selector: str
++    priv tool: str
++    priv tool_generation: ToolGeneration
++    priv provider: str
++    priv runtime: ToolGeneration
++}
++
++pub fn dev_intel_pin(provider_dir: str, tool: str) -> Option<DevIntelPin> needs { std.os.Libc } {
++    let (real, generation) = dev_path_generation(tool) ?? return .None
++    let provider = "$provider_dir/${blood.dev_arm64.DEV_DYLIB}"
++    let runtime = dev_generation(provider) ?? return .None
++    .Some(DevIntelPin { selector: tool.clone(), tool: real, tool_generation: generation, provider, runtime })
++}
++
++priv fn dev_intel_pin_current(p: DevIntelPin) -> bool needs { std.os.Libc } {
++    dev_path_generation(p.selector) == .Some((p.tool.clone(),p.tool_generation)) && dev_generation(p.provider) == .Some(p.runtime)
++}
++
++@derive(bind.Pack)
++priv struct DevIntelSeal {
++    priv request: blood.Hash
++    priv version: DevVersion
++    priv index: blood.Hash
++    priv index_file: ToolGeneration
++    priv executable: ToolGeneration
++    priv metadata_file: Option<ToolGeneration>
++    priv pin: DevIntelPin
++}
++
++priv fn dev_intel_fits<T: bind.Pack>(stream: DevStream, idx: DevIntelIndex<T>, pin: DevIntelPin, file: ToolGeneration) -> bool {
++    stream.intel_macho && idx.image.receipt_ready() && idx.image.path() == stream.path &&
++        idx.image.inode() == file.ino && idx.image.size() == file.len &&
++        "${idx.image.provider_dir()}/${blood.dev_arm64.DEV_DYLIB}" == pin.provider
++}
++
++/// Hold dev_lock(stream) from opening or starting a cold build through the
++/// commit. Commit the seal last, using the prepublication provider/tool pin.
++pub fn dev_intel_commit<T: bind.Pack>(stream: DevStream, idx: DevIntelIndex<T>, pin: DevIntelPin, metadata: Option<Vec<u8>> = .None) -> bool needs { std.os.Libc } {
++    if !stream.intel_macho || !dev_intel_pin_current(pin) { return false }
++    let file = dev_generation(stream.path) ?? return false
++    if !dev_intel_fits(stream,idx,pin,file) { return false }
++    let base = "${stream.base}.intel"
++    let meta_file: Option<ToolGeneration> = .None
++    if idx.version.metadata is .Some(want) {
++        let path = "$base.meta"
++        if metadata is .Some(raw) {
++            if blood.digest(DEV_STATIC_DOMAIN,raw.view_of()) != want { return false }
++            std.os.replace_file(path,raw.view_of(),.RenameOnly) ?? return false
++        } else {
++            let old = dev_read(path) ?? return false
++            if blood.digest(DEV_STATIC_DOMAIN,old.view_of()) != want { return false }
++        }
++        meta_file = .Some(dev_generation(path) ?? return false)
++    } else if metadata is .Some { return false }
++    let bytes = blood.codec.pack(idx)
++    let index = blood.digest("b2.macos-x64.index.v1",bytes.view_of())
++    std.os.replace_file("$base.index",bytes.view_of(),.RenameOnly) ?? return false
++    let index_file = dev_generation("$base.index") ?? return false
++    if !dev_intel_pin_current(pin) || dev_generation(stream.path) != .Some(file) { return false }
++    let seal = DevIntelSeal { request: stream.request, version: idx.version, index, index_file, executable: file, metadata_file: meta_file, pin: pin.clone() }
++    let check = dev_digest("b2.macos-x64.seal.v1",seal)
++    let bytes = blood.codec.pack((seal,check))
++    std.os.replace_file("$base.receipt",bytes.view_of(),.RenameOnly) ?? return false
++    true
++}
++
++/// Fail closed on stale image, provider, tool, sidecar, index or metadata.
++/// This will never decode a legacy ELF or ARM image as an Intel image.
++pub fn dev_intel_open<T: bind.Pack>(stream: DevStream) -> Option<(DevIntelIndex<T>, DevIntelPin)> needs { std.os.Libc } {
++    if !stream.intel_macho { return .None }
++    let base = "${stream.base}.intel"
++    let raw = dev_read("$base.receipt") ?? return .None
++    let (seal, check) = blood.codec.unpack_bytes<(DevIntelSeal,blood.Hash)>(raw.view_of()) ?? return .None
++    if seal.request != stream.request || check != dev_digest("b2.macos-x64.seal.v1",seal) || !dev_intel_pin_current(seal.pin) { return .None }
++    if dev_generation(stream.path) != .Some(seal.executable) || dev_generation("$base.index") != .Some(seal.index_file) { return .None }
++    if seal.version.metadata is .Some {
++        if seal.metadata_file is .None || dev_generation("$base.meta") != seal.metadata_file { return .None }
++    } else if seal.metadata_file is .Some { return .None }
++    let data = dev_read("$base.index") ?? return .None
++    if blood.digest("b2.macos-x64.index.v1",data.view_of()) != seal.index { return .None }
++    let idx = blood.codec.unpack_bytes<DevIntelIndex<T>>(data.view_of()) ?? return .None
++    if idx.version != seal.version || !dev_intel_fits(stream,idx,seal.pin,seal.executable) { return .None }
++    .Some((move idx, move seal.pin))
++}
+diff --git a/compiler/emit/dev/intel_index_tests.blood b/compiler/emit/dev/intel_index_tests.blood
+new file mode 100644
+index 0000000..1866547
+--- /dev/null
++++ b/compiler/emit/dev/intel_index_tests.blood
+@@ -0,0 +1,68 @@
++namespace blood.emit;
++
++test "Intel Mach-O stream ABI isolates its directory and digest domains without changing Linux or ARM" {
++    assert dev_cache_abi(.Some(.Aarch64MacOs)) == .Some(.ArmMach)
++    assert dev_cache_abi(.Some(.X86_64MacOs)) == .Some(.IntelMach)
++    assert dev_cache_abi(.Some(.X86_64Linux)) == .Some(.LinuxElf)
++    assert dev_cache_abi(.None) is .None
++    assert dev_cache_abi(.Some(.X86_64Windows)) is .None
++    assert dev_cache_dir_tag(.IntelMach) == "dev-macos-x64/streams"
++    assert dev_cache_image_domain(.ArmMach) == DEV_INDEX_SCHEMA
++    assert dev_cache_image_domain(.LinuxElf) == "b2.x64.image.v1"
++    for other in [DevCacheAbi.ArmMach,DevCacheAbi.LinuxElf] {
++        assert dev_cache_dir_tag(.IntelMach) != dev_cache_dir_tag(other)
++        assert blood.digest(dev_cache_stream_domain(.IntelMach),b"identical -o") != blood.digest(dev_cache_stream_domain(other),b"identical -o")
++        assert blood.digest(dev_cache_image_domain(.IntelMach),b"same stages") != blood.digest(dev_cache_image_domain(other),b"same stages")
++    }
++}
++
++test "Intel Mach-O atomic receipt rejects cross-format, stale tool/provider, swapped metadata/index/output" {
++    if std.os.target_os() > 1u8 { return }
++    provide { std.sys.Host, std.os.Libc } {
++        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
++        let tmp = std.os.temp_dir(root,"blood-intel-cache")?
++        defer { std.sys.Fs.remove_tree(tmp) ?? () }
++        let dir = std.sys.Fs.resolve(tmp)?
++        let lib = "$dir/${blood.dev_arm64.DEV_DYLIB}"
++        let tool = "$dir/cc"
++        // Generation-only fixture files, never dlopened or executed.
++        std.os.replace_file(lib,b"provider",.RenameOnly)?
++        std.os.replace_file(tool,b"compiler",.RenameOnly)?
++        let pin = dev_intel_pin(dir,tool) ?? return assert false
++        let path = "$dir/out"
++        let obj = compiler.ObjImage { target: .X86_64, text: [0x31u8,0xc0,0xc3], rodata: [], relocs: [],
++            symbols: [compiler.ObjSymDef { name: "_body", kind: .Global, section: .Text, at: 0 }] }
++        let image = blood.dev_arm64.publish_intel_objects([obj.clone()],blood.dev_arm64.Provisioned { dir: dir.clone(), exports: ["blood_dev_run"] },path)?
++        let stream = DevStream { base: "$dir/stream", testing: false, path: path.clone(), request: blood.digest("test",b"Intel"), intel_macho: true }
++        let lock = dev_lock(stream)?
++        defer std.sys.close_quiet(move lock)
++        let raw: Vec<u8> = [7u8,9,1]
++        let idx = DevIntelIndex { image, version: DevVersion { planner_stamp: blood.digest("test",b"v1"), metadata: .Some(blood.digest(DEV_STATIC_DOMAIN,raw.view_of())) }, state: 301u64 }
++        let idxpath = "${stream.base}.intel.index"
++        assert dev_intel_commit(stream,idx,pin,.Some(raw.clone()))
++        let (got,got_pin) = dev_intel_open<u64>(stream) ?? return assert false
++        assert got.state == 301 && got.version == idx.version && got.image.inode() == idx.image.inode() && got_pin == pin
++        let legacy = DevStream { intel_macho: false, ..stream.clone() }
++        assert dev_intel_open<u64>(legacy) is .None && !dev_intel_commit(legacy,idx,pin)
++        assert dev_intel_open<u64>(DevStream { request: blood.zero_hash(), ..stream.clone() }) is .None
++        let meta = "${stream.base}.intel.meta"
++        std.os.replace_file(meta,b"bad",.RenameOnly)?
++        assert dev_intel_open<u64>(stream) is .None && !dev_intel_commit(stream,idx,pin)
++        assert dev_intel_commit(stream,idx,pin,.Some(raw.clone()))
++        std.os.replace_file(idxpath,b"bad index",.RenameOnly)?
++        assert dev_intel_open<u64>(stream) is .None
++        assert dev_intel_commit(stream,idx,pin)
++        std.os.replace_file(lib,b"provider",.RenameOnly)?
++        assert dev_intel_open<u64>(stream) is .None && !dev_intel_commit(stream,idx,pin)
++        let next = dev_intel_pin(dir,tool) ?? return assert false
++        assert next != pin
++        // A new cold emission for the new provider, not a reseal of the old image.
++        let newer = blood.dev_arm64.publish_intel_objects([obj],blood.dev_arm64.Provisioned { dir: dir.clone(), exports: ["blood_dev_run"] },path)?
++        let idx2: DevIntelIndex<u64> = DevIntelIndex { image: newer, ..idx.clone() }
++        assert !dev_intel_commit(stream,idx,next) && dev_intel_commit(stream,idx2,next)
++        std.os.replace_file(tool,b"compiler",.RenameOnly)?
++        assert dev_intel_open<u64>(stream) is .None && !dev_intel_commit(stream,idx2,next)
++        std.os.replace_file(path,b"wrong image",.RenameOnly)?
++        assert dev_intel_open<u64>(stream) is .None
++    }
++}
+diff --git a/compiler/emit/dev/runtime.blood b/compiler/emit/dev/runtime.blood
+index 71dc74f..07a3ab9 100644
+--- a/compiler/emit/dev/runtime.blood
++++ b/compiler/emit/dev/runtime.blood
+@@ -76,8 +76,8 @@ pub fn dev_resolve_layer1_x64(
+ /// they cannot write into an external `BLOOD_DEV_PROVISION` directory. Otherwise prefers explicit
+ /// `BLOOD_DEV_PROVISION`, then a dedicated subdirectory of `host_cache` (`BLOOD_OBJ_CACHE`
+ /// or default `~/.cache/blood/objs`), falling back to the build's own `objs_dir`.
+-pub fn dev_provider_cache_dir(x64: bool, objs_dir: str, host_cache: Option<str>, access: HostCacheAccess) -> str needs { std.os.Libc } {
+-    let sub = if x64 { "dev-x64/provider" } else { "dev-provider" }
++pub fn dev_provider_cache_dir(x64: bool, objs_dir: str, host_cache: Option<str>, access: HostCacheAccess, intel_macho: bool = false) -> str needs { std.os.Libc } {
++    let sub = if intel_macho { "dev-macos-x64/provider" } else if x64 { "dev-x64/provider" } else { "dev-provider" }
+     let fallback = if objs_dir == "/" { "/$sub" } else { "$objs_dir/$sub" }
+     if access is .ReadOnly || verify_knob_on() || blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") { return fallback }
+     let base: str = if host_cache is .Some(hc) { hc.trim() } else { "" }
