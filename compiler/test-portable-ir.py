@@ -220,6 +220,8 @@ def main():
     blood=opts.blood.resolve()
     cc=shutil.which(opts.clang)
     demand(cc,"provide a working --clang")
+    if opts.native_execute:
+        os.environ["SDKROOT"] = run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).strip()
     cc=str(Path(cc).absolute())
     if opts.native_execute:
         demand(platform.system()=="Darwin" and platform.machine()=="x86_64","native execution requires an Intel Mac")

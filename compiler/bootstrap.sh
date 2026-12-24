@@ -43,6 +43,11 @@ intel_host() {
     osver=$(sw_vers -productVersion)
     [[ "${osver%%.*}" -ge 14 ]] || die "macOS 14 or newer is required"
     printf 'native host: %s %s\n' "$(uname -sm)" "$osver"
+    # Calling the Xcode toolchain binary directly bypasses the /usr/bin
+    # shim that normally selects the SDK containing libSystem and libm.
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+    [[ -d "$SDKROOT" ]] || die "macOS SDK unavailable: $SDKROOT"
+    export SDKROOT
     export MACOSX_DEPLOYMENT_TARGET=14.0 BLOOD_CPU=generic
 }
 source_receipt() {
@@ -166,7 +171,12 @@ case "$1" in
         grep -E '^cflags:.*--target=x86_64-apple-macosx14\.0([. ]|$)' "$work/ir/MANIFEST.txt"
         # The emitted script is produced by the pinned and checked-out compiler,
         # contains all its listed IR/native sources, and links with Clang alone.
-        (cd "$work/ir" && CC="$(xcrun --find clang)" JOBS="$BLOOD_JOBS" sh bootstrap.sh)
+        cc=$(xcrun --sdk macosx --find clang)
+        # Check the actual driver and SDK before compiling hundreds of shards.
+        printf 'int main(void) { return 0; }\n' |
+            "$cc" --target=x86_64-apple-macosx14.0 -x c - -lm -o "$work/link-probe"
+        "$work/link-probe"
+        (cd "$work/ir" && CC="$cc" JOBS="$BLOOD_JOBS" sh bootstrap.sh)
         pack_seed "$work/ir/blood0" "$work/ir/COMPILER-SOURCE.json"
         ;;
     native)
@@ -189,8 +199,7 @@ case "$1" in
         "$seed" --version
         mkdir "$work/install"
         blood="$work/install/blood"
-        (cd "$boot" && BLOOD_QUERY_PROFILE=1 "$seed" --db "$work/self-db" --json build blood.drive.main -o "$blood") > "$work/self-build.json"
-        cat "$work/self-build.json"
+        (cd "$boot" && BLOOD_QUERY_PROFILE=1 "$seed" --db "$work/self-db" --json build blood.drive.main -o "$blood") | tee "$work/self-build.json"
         jq -e '.ok == true and .route == "query-v2"' "$work/self-build.json" >/dev/null
         codesign --force --sign - --timestamp=none "$blood"
         codesign --verify --strict "$blood"
@@ -222,8 +231,7 @@ case "$1" in
             "std/sync/atomic_tests.blood|park_u32, wake_one_u32, and wake_all_u32 stress across threads"; do
             file=${spec%%|*}
             filter=${spec#*|}
-            (cd "$boot" && "$blood" --db "$work/port-regression-db" --json test "$file" -k "$filter") > "$work/port-regression.json"
-            cat "$work/port-regression.json"
+            (cd "$boot" && "$blood" --db "$work/port-regression-db" --json test "$file" -k "$filter") | tee "$work/port-regression.json"
             jq -e '.ok == true and .executed == 1 and .failed == 0 and .refused == 0 and .skipped == 0' "$work/port-regression.json" >/dev/null
         done
         bash "$here/test-k2-intel-program.sh" "$blood" "$boot" "$work/install/std-store"
