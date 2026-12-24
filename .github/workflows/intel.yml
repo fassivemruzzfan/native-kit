@@ -49,7 +49,7 @@ permissions:
 
 concurrency:
   group: intel-macos-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   BLOOD_THREADS: '1'
@@ -156,6 +156,11 @@ jobs:
           bash compiler/verify-macho.sh build/bnk build/libbnk.dylib build/bnk.node \
             dist/BloodNativeKit/CBloodNativeKit.xcframework/macos-x86_64/libCBloodNativeKit.a
           (cd dist && shasum -a 256 -c BloodNativeKit-macos-x86_64.zip.sha256)
+          python3 compiler/test_audit_sonoma.py -v
+          python3 compiler/audit_sonoma.py --inspect \
+            "$BLOOD" "$RUNNER_TEMP/native-kit-compiler/install/blood-dev" \
+            build/bnk build/libbnk.dylib build/bnk.node build/abi build/embed build/background \
+            dist/BloodNativeKit/CBloodNativeKit.xcframework/macos-x86_64/libCBloodNativeKit.a
       - name: Package the tested compiler (including std store and blood-dev)
         run: |
           set -euo pipefail

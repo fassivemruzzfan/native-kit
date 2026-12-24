@@ -86,7 +86,7 @@ index 9db82f0..ccd5175 100644
                  }
              }
 diff --git a/compiler/drive/build/targets_tests.blood b/compiler/drive/build/targets_tests.blood
-index a587872..93fb767 100644
+index a587872..9f2e10d 100644
 --- a/compiler/drive/build/targets_tests.blood
 +++ b/compiler/drive/build/targets_tests.blood
 @@ -351,7 +351,7 @@ test "K2 --emit-ir refuses macOS triples below 15.0 and malformed versions while
@@ -98,9 +98,12 @@ index a587872..93fb767 100644
          assert !std.sys.Fs.exists("$dir/mac-x64")?
  
          let dar23 = tgt_run(
-@@ -881,7 +881,7 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
+@@ -879,9 +879,9 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
+         assert qv2_link_refusal(.StaticLib, ok, Option.None) is Option.None
+     }
      let win_rule = qv2_link_refusal(.StaticLib, "windows-x64", Option.None)
-     assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple and Linux ELF targets only; 'windows-x64' is not supported"
+-    assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple and Linux ELF targets only; 'windows-x64' is not supported"
++    assert win_rule is Option.Some(why) && why == "--staticlib is supported for macOS x86_64, arm64 Apple and Linux ELF targets only; 'windows-x64' is not supported"
      assert qv2_link_refusal(.StaticLib, "wasm32-unknown-unknown", Option.None) is Option.Some(_)
 -    assert qv2_link_refusal(.StaticLib, "macos-x64", Option.None) is Option.Some(_)
 +    assert qv2_link_refusal(.StaticLib, "macos-x64", Option.None) is Option.None
@@ -224,6 +227,24 @@ index 1e962e0..4d42263 100644
          (.Linux, .Some(.X86_64)) => Result.Ok("linux-x86_64")
          (.Linux, .Some(.Aarch64)) => Result.Ok("linux-arm64")
          (.Windows, _) => Result.Err("automatic install is not yet supported on Windows; use tools/install/install.ps1 with -InstallRoot to preserve .blood-proof-mtimes")
+diff --git a/compiler/drive_core/toolchain/manage_tests.blood b/compiler/drive_core/toolchain/manage_tests.blood
+index 7351197..2117c49 100644
+--- a/compiler/drive_core/toolchain/manage_tests.blood
++++ b/compiler/drive_core/toolchain/manage_tests.blood
+@@ -3294,11 +3294,8 @@ test "toolchain_host_platform_for maps supported hosts including linux-arm64 and
+     }
+     assert win_arm64.contains("install.ps1")
+ 
+-    let Result.Err(mac_intel) = toolchain_host_platform_for(std.os.Os.MacOs, Option.Some(std.os.CpuArch.X86_64)) else {
+-        assert false
+-        return
+-    }
+-    assert mac_intel.contains("no prebuilt")
++    assert toolchain_host_platform_for(std.os.Os.MacOs, Option.Some(std.os.CpuArch.X86_64)) == Result.Ok("macos-x86_64")
++    assert toolchain_archive_name("0.1.0", "macos-x86_64") == "blood-0.1.0-macos-x86_64.tar.gz"
+ 
+     let Result.Err(win_none) = toolchain_host_platform_for(std.os.Os.Windows, Option.None) else {
+         assert false
 diff --git a/compiler/drive_core/toolchain/update.blood b/compiler/drive_core/toolchain/update.blood
 index 7adf943..ca3e91e 100644
 --- a/compiler/drive_core/toolchain/update.blood

@@ -22,3 +22,5 @@ adapters, testing the SDK and real WebKit/media behavior, and auditing each dist
 Mach-O image and static archive for the Intel architecture and Sonoma deployment floor.
 An Intel macOS 15 runner is not genuine macOS 14 runtime evidence. Sonoma hosted runners
 are retired; macOS 14 runtime verification requires a separate Intel Mac with Sonoma.
+
+See [bootstrap instructions](README-bootstrap.md) and the [Sonoma import audit](SONOMA-AUDIT.md).

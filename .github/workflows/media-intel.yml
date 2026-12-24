@@ -1,0 +1,33 @@
+name: Intel AVFoundation media fallback
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/media-intel.yml'
+      - 'runtime/native/media.m'
+      - 'runtime/native/transcode.m'
+      - 'runtime/native/host.h'
+      - 'Makefile'
+      - 'tests/media_fallback.*'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Verify native Intel host and dependencies
+        run: |
+          test "$(uname -sm)" = "Darwin x86_64"
+          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
+          sw_vers
+          xcrun clang --version
+          if ! command -v ffmpeg >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+          fi
+      - name: Run real standalone H.264 and HEVC fallback tests
+        run: make test-media-intel

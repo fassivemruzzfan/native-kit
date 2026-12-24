@@ -13,7 +13,7 @@ all:
 check:
 	$(BLOOD) check
 	$(BLOOD) lint
-test: adapters check
+test: adapters check test-media
 	clang -fobjc-arc -Wall -Wextra -Werror tests/background.m -framework AppKit -framework CoreGraphics -o build/background
 	BLOOD_NO_VERDICT_CACHE=1 $(BLOOD) test --release --all-reaching
 	python3 tests/integration.py
@@ -35,3 +35,15 @@ adapters: all
 	clang -Wall -Wextra -Werror -bundle -undefined dynamic_lookup -I$(NODE_INCLUDE) examples/node.c $(LINK) -o build/bnk.node
 	cp sdk/node/index.mjs build/index.mjs
 	$(RUSTC) --edition 2021 -Dwarnings examples/embed.rs -L build -C link-arg=-Wl,-rpath,@loader_path -o build/embed
+
+# Independent of the Blood bootstrap, WebKit, a GPU and a logged-in GUI.
+.PHONY: test-media test-media-intel
+build/media-fallback: tests/media_fallback.m runtime/native/transcode.m runtime/native/host.h
+	mkdir -p build
+	clang -fobjc-arc -fobjc-arc-exceptions -Wall -Wextra -Werror tests/media_fallback.m \
+	  -framework Foundation -framework AVFoundation -framework VideoToolbox -framework CoreMedia \
+	  -framework CoreVideo -framework CoreFoundation -o $@
+test-media: build/media-fallback
+	python3 tests/media_fallback.py $<
+test-media-intel: build/media-fallback
+	python3 tests/media_fallback.py --require-native-intel $<

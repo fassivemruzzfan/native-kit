@@ -22,6 +22,8 @@ void Pump(void);
 uint64_t Store(NSData *data);
 NSData *Encoded(Object result);
 NSView *BNKView(NSString *tab);
+@class AVAsset, AVAssetTrack;
+Object BNKTranscode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio, Object args);
 Object MediaCall(NSString *name, Object args);
 NSData *BNKSnapshotPNG(CGImageRef image);
 Object Snapshot(CGImageRef image, NSString *path, NSString *caption);

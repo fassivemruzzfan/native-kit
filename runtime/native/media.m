@@ -211,130 +211,6 @@ static Object Frames(AVAsset *asset, AVAssetTrack *video, Object args, CGSize di
     return output;
 }
 
-// Keep both tracks moving. A full writer input can require samples from the other
-// track before it becomes ready again. Only one decoded sample is held per append.
-static NSString *Encode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio, Object args, NSURL *temporary, BOOL hardware) {
-    BOOL hevc = [args[@"codec"] isEqual:@"hevc"];
-    if (!hevc && ![args[@"codec"] isEqual:@"h264"]) return @"Expected h264 or hevc";
-    NSNumber *bitrate = args[@"bitrate"] ?: @6000000;
-    if (bitrate.integerValue < 64000 || bitrate.integerValue > 200000000) return @"Invalid bitrate";
-    NSError *error = nil;
-    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
-    if (!reader) return error.localizedDescription ?: @"Cannot read asset";
-    AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:temporary fileType:AVFileTypeMPEG4 error:&error];
-    if (!writer) return error.localizedDescription ?: @"Cannot create writer";
-    NSArray *tracks = audio ? @[video,audio] : @[video];
-    NSDictionary *decode[] = {
-        @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)},
-        @{AVFormatIDKey:@(kAudioFormatLinearPCM)}
-    };
-    NSMutableDictionary *compression = [@{AVVideoAverageBitRateKey:bitrate} mutableCopy];
-    if (hardware && [args[@"preferSpeed"] ?: @YES boolValue]) {
-        compression[(__bridge NSString *)kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality] = @YES;
-    }
-    NSDictionary *encode[] = {
-        @{AVVideoCodecKey:hevc ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264,
-          AVVideoWidthKey:@(video.naturalSize.width), AVVideoHeightKey:@(video.naturalSize.height),
-          AVVideoCompressionPropertiesKey:compression,
-          AVVideoEncoderSpecificationKey:@{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@(hardware),
-              (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder:@(hardware)}},
-        @{AVFormatIDKey:@(kAudioFormatMPEG4AAC),AVNumberOfChannelsKey:@2,AVSampleRateKey:@48000,AVEncoderBitRateKey:@128000}
-    };
-    NSMutableArray<AVAssetReaderTrackOutput *> *sources = [NSMutableArray array];
-    NSMutableArray<AVAssetWriterInput *> *sinks = [NSMutableArray array];
-    for (NSUInteger i=0; i<tracks.count; i++) {
-        AVAssetTrack *track = tracks[i];
-        AVAssetReaderTrackOutput *source = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:decode[i]];
-        source.alwaysCopiesSampleData = NO;
-        if (![writer canApplyOutputSettings:encode[i] forMediaType:track.mediaType]) return @"Unsupported encoder settings";
-        AVAssetWriterInput *sink = [AVAssetWriterInput assetWriterInputWithMediaType:track.mediaType outputSettings:encode[i]];
-        if (!i) sink.transform = video.preferredTransform;
-        if (![reader canAddOutput:source] || ![writer canAddInput:sink]) return @"Unsupported media settings";
-        [reader addOutput:source];
-        [writer addInput:sink];
-        [sources addObject:source];
-        [sinks addObject:sink];
-    }
-    if (![reader startReading] || ![writer startWriting]) {
-        NSString *reason = reader.error.localizedDescription ?: writer.error.localizedDescription ?: @"Could not start encoder";
-        [reader cancelReading];
-        [writer cancelWriting];
-        return reason;
-    }
-    [writer startSessionAtSourceTime:kCMTimeZero];
-    BOOL finished[2] = {NO, !audio};
-    double lastProgress = NSProcessInfo.processInfo.systemUptime;
-    while (!finished[0] || !finished[1]) @autoreleasepool {
-        BOOL progress = NO;
-        for (NSUInteger i=0; i<tracks.count; i++) {
-            if (finished[i] || !sinks[i].readyForMoreMediaData) continue;
-            CMSampleBufferRef sample = [sources[i] copyNextSampleBuffer];
-            if (!sample) {
-                finished[i] = YES;
-                [sinks[i] markAsFinished];
-            } else {
-                BOOL accepted = [sinks[i] appendSampleBuffer:sample];
-                CFRelease(sample);
-                if (!accepted) {
-                    [reader cancelReading];
-                    [writer cancelWriting];
-                    return writer.error.localizedDescription ?: @"Encoder rejected sample";
-                }
-            }
-            progress = YES;
-        }
-        double now = NSProcessInfo.processInfo.systemUptime;
-        if (reader.status == AVAssetReaderStatusFailed || writer.status == AVAssetWriterStatusFailed || now-lastProgress > 60) {
-            NSString *reason = reader.error.localizedDescription ?: writer.error.localizedDescription ?: @"Encoder stalled";
-            [reader cancelReading];
-            [writer cancelWriting];
-            return reason;
-        }
-        if (progress) lastProgress = now;
-        else CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.0001,true);
-    }
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
-    if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_SEC))) {
-        [writer cancelWriting];
-        return @"Finalization timeout";
-    }
-    if (writer.status != AVAssetWriterStatusCompleted) return writer.error.localizedDescription ?: @"Transcode failed";
-    return nil;
-}
-
-// AVFoundation may raise an exception for an unavailable encoder setting. Translate
-// this into a normal attempt failure so Intel can try its software encoder.
-static NSString *TryEncode(AVAsset *asset, AVAssetTrack *video, AVAssetTrack *audio, Object args, NSURL *temporary, BOOL hardware) {
-    @try { return Encode(asset,video,audio,args,temporary,hardware); }
-    @catch (NSException *error) { return error.reason ?: @"Unsupported encoder settings"; }
-}
-
-static Object Transcode(AVAsset *asset, AVAssetTrack *track, AVAssetTrack *audio, Object args) {
-    NSString *path = args[@"output"];
-    if (!path.isAbsolutePath || [NSFileManager.defaultManager fileExistsAtPath:path]) return Failure(@"Expected new absolute output path");
-    NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"mp4"];
-    NSURL *temp = [NSURL fileURLWithPath:[path.stringByDeletingLastPathComponent stringByAppendingPathComponent:name]];
-    @try {
-        BOOL hardware = YES;
-        NSString *error = TryEncode(asset,track,audio,args,temp,hardware);
-#if defined(__x86_64__)
-        // Intel VideoToolbox encoder capabilities vary by CPU/GPU generation and VM.
-        // Retry only with a fresh file and explicitly disable hardware on the second attempt.
-        if (error) {
-            NSString *hardwareError = error;
-            [NSFileManager.defaultManager removeItemAtURL:temp error:nil];
-            hardware = NO;
-            error = TryEncode(asset,track,audio,args,temp,hardware);
-            if (error) return Failure([NSString stringWithFormat:@"Hardware: %@; software: %@",hardwareError,error]);
-        }
-#endif
-        if (error) return Failure(error);
-        if (link(temp.fileSystemRepresentation,path.fileSystemRepresentation)) return Failure(@"Cannot publish completed video");
-        return @{@"output":path, @"codec":args[@"codec"], @"hardware":@(hardware)};
-    } @finally { [NSFileManager.defaultManager removeItemAtURL:temp error:nil]; }
-}
-
 Object MediaCall(NSString *name, Object args) {
     if ([name isEqual:@"image_thumbnails"]) return Batch(args);
     NSURL *url = Input(args[@"path"]);
@@ -382,7 +258,7 @@ Object MediaCall(NSString *name, Object args) {
     if (!(duration>0 && isfinite(duration) && size.width>=1 && size.height>=1 && size.width*size.height<=100000000))
         return Failure(@"Invalid or oversized video");
     if ([name isEqual:@"film_frames"]) return Frames(asset,video,args,size,video.nominalFrameRate,duration);
-    if ([name isEqual:@"media_transcode"]) return Transcode(asset,video,audio.firstObject,args);
+    if ([name isEqual:@"media_transcode"]) return BNKTranscode(asset,video,audio.firstObject,args);
     CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)video.formatDescriptions.firstObject;
     FourCharCode code = format ? CFSwapInt32HostToBig(CMFormatDescriptionGetMediaSubType(format)) : 0;
     return @{@"type":@"video", @"width":@(size.width), @"height":@(size.height), @"duration":@(duration),
