@@ -1,0 +1,175 @@
+name: Intel macOS compiler and SDK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'compiler/**'
+      - '.github/workflows/intel.yml'
+      - 'Makefile'
+      - 'workspace.blood'
+      - 'contract/**'
+      - 'runtime/**'
+      - 'registry/**'
+      - 'web/**'
+      - 'media/**'
+      - 'cli/**'
+      - 'cabi/**'
+      - 'sdk/**'
+      - 'examples/**'
+      - 'tests/**'
+  pull_request:
+    paths:
+      - 'compiler/**'
+      - '.github/workflows/intel.yml'
+      - 'Makefile'
+      - 'workspace.blood'
+      - 'contract/**'
+      - 'runtime/**'
+      - 'registry/**'
+      - 'web/**'
+      - 'media/**'
+      - 'cli/**'
+      - 'cabi/**'
+      - 'sdk/**'
+      - 'examples/**'
+      - 'tests/**'
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: 'Bootstrap compiler on Linux (portable IR) or Apple Silicon (Mach-O cross-build)'
+        type: choice
+        default: 'linux-ir'
+        options: ['linux-ir', 'arm-cross']
+
+# No paid larger runners, release publication, secrets, or persistent/owner
+# self-hosted runner exposure. Public repo standard runners only.
+permissions:
+  contents: read
+
+concurrency:
+  group: intel-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_THREADS: '1'
+  BLOOD_JOBS: '1'
+  COPYFILE_DISABLE: '1'
+
+jobs:
+  bootstrap-linux:
+    if: github.event_name != 'workflow_dispatch' || inputs.bootstrap == 'linux-ir'
+    # 16 GiB standard public runner; ARM standard Mac is only 7 GiB, whereas
+    # upstream compiler builds have measured >12 GiB on 14 GiB ARM runners.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Bootstrap pinned compiler and export Intel Darwin IR
+        run: |
+          set -euo pipefail
+          uname -sm
+          free -h
+          bash compiler/bootstrap.sh emit-linux "$RUNNER_TEMP/native-kit-bootstrap"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blood-intel-bootstrap
+          path: ${{ runner.temp }}/native-kit-bootstrap/transfer/
+          if-no-files-found: error
+          compression-level: 0
+
+  bootstrap-arm:
+    if: github.event_name == 'workflow_dispatch' && inputs.bootstrap == 'arm-cross'
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build patched ARM compiler then cross-build Intel seed
+        run: bash compiler/bootstrap.sh cross-arm "$RUNNER_TEMP/native-kit-bootstrap"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blood-intel-bootstrap
+          path: ${{ runner.temp }}/native-kit-bootstrap/transfer/
+          if-no-files-found: error
+          compression-level: 0
+
+  native-intel:
+    needs: [bootstrap-linux, bootstrap-arm]
+    if: >-
+      ${{ !cancelled() &&
+      (needs.bootstrap-linux.result == 'success' || needs.bootstrap-arm.result == 'success') }}
+    # GitHub retired its macOS 14 hosted image on Nov 2, 2026. This
+    # executes natively on Intel 15; Mach-O minimum target is 14.0.
+    # Physical Sonoma execution is separately necessary before claiming it.
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: blood-intel-bootstrap
+          path: ${{ runner.temp }}/native-kit-transfer
+      - name: Real x86_64 runner and native patched compiler
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Darwin x86_64"
+          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
+          sw_vers
+          xcodebuild -version
+          xcrun clang --version
+          transfer="$RUNNER_TEMP/native-kit-transfer"
+          if test -f "$transfer/blood-x86_64-ir.tar.gz"; then
+            bash compiler/bootstrap.sh link-ir "$transfer/blood-x86_64-ir.tar.gz" "$RUNNER_TEMP/native-kit-linked"
+            transfer="$RUNNER_TEMP/native-kit-linked/transfer"
+          fi
+          bash compiler/bootstrap.sh native "$transfer/blood-x86_64.tar.gz" "$RUNNER_TEMP/native-kit-compiler"
+          echo "BLOOD=$RUNNER_TEMP/native-kit-compiler/install/blood" >> "$GITHUB_ENV"
+          echo "BLOOD_STD_STORE=$RUNNER_TEMP/native-kit-compiler/install/std-store" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: SDK tool prerequisites
+        run: |
+          set -euo pipefail
+          node --version
+          rustc --version
+          swift --version
+          python3 --version
+          if ! command -v ffmpeg >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+          fi
+          ffmpeg -version
+      - name: Run complete upstream native-kit build, test and package gates
+        run: |
+          set -euo pipefail
+          make verify BLOOD="$BLOOD" RUSTC="$(command -v rustc)"
+          bash compiler/verify-macho.sh build/bnk build/libbnk.dylib build/bnk.node \
+            dist/BloodNativeKit/CBloodNativeKit.xcframework/macos-x86_64/libCBloodNativeKit.a
+          (cd dist && shasum -a 256 -c BloodNativeKit-macos-x86_64.zip.sha256)
+      - name: Package the tested compiler (including std store and blood-dev)
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/native-kit-release"
+          dist="$RUNNER_TEMP/native-kit-release"
+          tar -C "$RUNNER_TEMP/native-kit-compiler/install" -czf "$dist/blood-intel-macos14.tar.gz" .
+          (cd "$dist" && shasum -a 256 blood-intel-macos14.tar.gz > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-kit-intel-macos14
+          path: |
+            dist/BloodNativeKit-macos-x86_64.zip
+            dist/BloodNativeKit-macos-x86_64.zip.sha256
+            ${{ runner.temp }}/native-kit-release/blood-intel-macos14.tar.gz
+            ${{ runner.temp }}/native-kit-release/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0

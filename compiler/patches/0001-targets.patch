@@ -25,8 +25,68 @@ index c2da069..9e775fe 100644
                                  })
                              }
                          } else if apple_triple_floor(p.target) is .Some(floor)
+diff --git a/compiler/comptime/emit_lib_cache/clang.blood b/compiler/comptime/emit_lib_cache/clang.blood
+index 9044f4c..8009dbe 100644
+--- a/compiler/comptime/emit_lib_cache/clang.blood
++++ b/compiler/comptime/emit_lib_cache/clang.blood
+@@ -276,7 +276,7 @@ priv fn el_elf_link_flags(lld: Option<str>) -> Vec<str> {
+ priv fn el_compile_flags(host: compiler.LlvmTarget, triple: str, opt: str) -> Vec<str> {
+     let flags: Vec<str> = [opt.clone(), "-ffp-contract=off", "-Wno-override-module", "-c"]
+     if host is .Aarch64MacOs || host is .X86_64MacOs {
+-        flags.push("-mmacosx-version-min=15.0")
++        flags.push(if host is .X86_64MacOs { "-mmacosx-version-min=14.0" } else { "-mmacosx-version-min=15.0" })
+     } else if host is .X86_64Windows {
+         flags.push("--target=$triple")
+         flags.push("-fms-runtime-lib=dll")
+@@ -324,7 +324,7 @@ priv fn el_link_spec_with(
+     } else if host is .Aarch64MacOs || host is .X86_64MacOs {
+         ElLinkSpec {
+             linker: clang.clone(),
+-            pre: ["-dynamiclib", "-mmacosx-version-min=15.0", "-Wl,-dead_strip"],
++            pre: ["-dynamiclib", if host is .X86_64MacOs { "-mmacosx-version-min=14.0" } else { "-mmacosx-version-min=15.0" }, "-Wl,-dead_strip"],
+             post: [],
+         }
+     } else {
+diff --git a/compiler/comptime/emit_lib_cache_tests.blood b/compiler/comptime/emit_lib_cache_tests.blood
+index abdab57..46b7fd4 100644
+--- a/compiler/comptime/emit_lib_cache_tests.blood
++++ b/compiler/comptime/emit_lib_cache_tests.blood
+@@ -361,6 +361,8 @@ test "el_obj_key and el_lib_key bind compile flags, link spec, and exe key witho
+     assert f_o0 == ["-O0", "-ffp-contract=off", "-Wno-override-module", "-c", "-fPIC"]
+     assert el_compile_flags(.Aarch64MacOs, "arm64-apple-darwin", "-O2")
+         == ["-O2", "-ffp-contract=off", "-Wno-override-module", "-c", "-mmacosx-version-min=15.0"]
++    assert el_compile_flags(.X86_64MacOs, "x86_64-apple-darwin", "-O2")
++        == ["-O2", "-ffp-contract=off", "-Wno-override-module", "-c", "-mmacosx-version-min=14.0"]
+     assert el_compile_flags(.X86_64Windows, "x86_64-pc-windows-msvc", "-O0") == ["-O0", "-ffp-contract=off", "-Wno-override-module", "-c", "--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=dll"]
+ 
+     let rt0 = el_obj_key(EL_RT_DOMAIN, clang, triple, f_o2, "rt-ir")
+@@ -376,6 +378,8 @@ test "el_obj_key and el_lib_key bind compile flags, link spec, and exe key witho
+     let link_none = el_link_spec_with(.X86_64Linux, clang, "", "", Option.None)
+     let link_lld = el_link_spec_with(.X86_64Linux, clang, "", "", Option.Some("/usr/lib/llvm-23/bin/ld.lld"))
+     let link_mac = el_link_spec_with(.Aarch64MacOs, clang, "", "", Option.None)
++    let intel_mac = el_link_spec_with(.X86_64MacOs, clang, "", "", Option.None)
++    assert intel_mac.pre.contains("-mmacosx-version-min=14.0")
+     let hdr = ElLibHeader {
+         exe_key: "exe-a", clang: clang.clone(), triple, rt_hex: rt0.clone(), base_hex: base0.clone(),
+     }
+diff --git a/compiler/drive/build/targets.blood b/compiler/drive/build/targets.blood
+index 9db82f0..ccd5175 100644
+--- a/compiler/drive/build/targets.blood
++++ b/compiler/drive/build/targets.blood
+@@ -274,9 +274,9 @@ pub fn qv2_link_refusal(kind: blood.drive_core.LinkKind, target: str, emit_heade
+                     return .None
+                 }
+                 if !blood.drive_core.link_is_apple(at) {
+-                    return .Some("--staticlib is supported for arm64 Apple and Linux ELF targets only; '$archive_shown' is not supported")
++                    return .Some("--staticlib is supported for macOS x86_64, arm64 Apple and Linux ELF targets only; '$archive_shown' is not supported")
+                 }
+-                if !blood.drive_core.link_is_apple_arm64(at) {
++                if !blood.drive_core.link_is_apple_arm64(at) && !(at.llvm_target() is compiler.LlvmTarget.X86_64MacOs) {
+                     return .Some("--staticlib supports Blood's arm64 Apple slices only (macos-arm64, ios-arm64, ios-sim-arm64, maccatalyst-arm64, tvos-arm64, tvos-sim-arm64, visionos-arm64, visionos-sim-arm64, watchos-arm64, watchos-sim-arm64); '$archive_shown' is not one of them")
+                 }
+             }
 diff --git a/compiler/drive/build/targets_tests.blood b/compiler/drive/build/targets_tests.blood
-index a587872..568a4d1 100644
+index a587872..93fb767 100644
 --- a/compiler/drive/build/targets_tests.blood
 +++ b/compiler/drive/build/targets_tests.blood
 @@ -351,7 +351,7 @@ test "K2 --emit-ir refuses macOS triples below 15.0 and malformed versions while
@@ -38,6 +98,15 @@ index a587872..568a4d1 100644
          assert !std.sys.Fs.exists("$dir/mac-x64")?
  
          let dar23 = tgt_run(
+@@ -881,7 +881,7 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
+     let win_rule = qv2_link_refusal(.StaticLib, "windows-x64", Option.None)
+     assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple and Linux ELF targets only; 'windows-x64' is not supported"
+     assert qv2_link_refusal(.StaticLib, "wasm32-unknown-unknown", Option.None) is Option.Some(_)
+-    assert qv2_link_refusal(.StaticLib, "macos-x64", Option.None) is Option.Some(_)
++    assert qv2_link_refusal(.StaticLib, "macos-x64", Option.None) is Option.None
+     assert qv2_link_refusal(.CDylib, "x86_64-unknown-linux-gnu", Option.Some("app.h")) is Option.None
+     assert qv2_link_refusal(.CDylib, "android-arm64", Option.None) is Option.None
+     assert qv2_link_refusal(.StaticLib, "android-arm64", Option.None) is Option.Some(_)
 diff --git a/compiler/drive_core/target_tests.blood b/compiler/drive_core/target_tests.blood
 index 910a3de..2f19d46 100644
 --- a/compiler/drive_core/target_tests.blood

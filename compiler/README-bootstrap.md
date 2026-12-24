@@ -1,0 +1,58 @@
+# Intel macOS compiler bootstrap
+
+Native-kit uses the entire upstream [Blood](https://github.com/anomalyco/blood) compiler pinned at
+`932e591be5ac93db64bb9fdc52c7ca8322485431`, not a replacement parser or a shim for native-kit's language subset.
+Upstream's own seed manifest pins its release bootstrap (v0.0.22). The bootstrap script fetches that exact
+source revision, applies this repository's compiler patches in lexical order and validates the seed
+archive against upstream's SHA-256 manifest. A verified seed builds the patched compiler for its native
+host before using the patched cross target.
+
+The [Intel workflow](../.github/workflows/intel.yml) uses free standard public-repository GitHub-hosted
+runners. Its default route emits portable LLVM IR on Linux x86_64 (16 GiB standard runner); the same
+workflow can be manually dispatched with `arm-cross` to compile a native Apple Silicon stage1 and then
+cross-build an x86_64 Mach-O. The ARM label only has 7 GiB; the optional route may exceed that capacity.
+Both routes run the resulting seed on a real Intel macOS runner to rebuild the compiler, seal a matching
+standard-library store, build the companion `blood-dev`, and run a clean-room compiler app plus all
+upstream native-kit `make verify` gates. Download the tested compiler and SDK from the workflow's artifacts
+only once all required jobs are green.
+
+For a local Apple Silicon system running macOS 15+ with Xcode/CLT, Git and jq:
+
+```sh
+bash compiler/bootstrap.sh cross-arm /tmp/blood-arm-stage
+# Copy both /tmp/blood-arm-stage/transfer files to your Intel Mac.
+```
+
+Alternatively on a Linux x86_64 system with Git, clang, jq and tar:
+
+```sh
+bash compiler/bootstrap.sh emit-linux /tmp/blood-linux-stage
+# Copy both /tmp/blood-linux-stage/transfer files to your Intel Mac.
+# Then execute this on Intel macOS, not Linux:
+bash compiler/bootstrap.sh link-ir /path/to/blood-x86_64-ir.tar.gz /tmp/blood-linked
+```
+
+On the Intel Mac, with Xcode/CLT, Git and jq, set the path below to the transferred seed archive (from
+cross-arm or link-ir). Keep its SHA256SUMS.txt in the same directory. Only use archives whose producer
+you trust; they include executable compiler code.
+
+```sh
+bash compiler/bootstrap.sh native /path/to/blood-x86_64.tar.gz /tmp/blood-intel-stage
+export BLOOD=/tmp/blood-intel-stage/install/blood
+export BLOOD_STD_STORE=/tmp/blood-intel-stage/install/std-store
+export MACOSX_DEPLOYMENT_TARGET=14.0
+export BLOOD_CPU=generic
+make verify
+```
+
+All WORK directories must be fresh/empty. For subsequent runs use different directories. For distribution,
+keep the patched compiler binary and its own std-store together. Compiler licenses and third-party
+notices are copied into the package.
+
+**Verification scope.** GitHub retired its macOS 14 hosted runner in November 2026
+([official notice](https://github.com/actions/runner-images/issues/13518)).
+The standard `macos-15-intel` job tests native Intel execution and verifies Mach-O architecture and
+macOS 14.0 deployment/load-command metadata. This is not execution on Sonoma 14.0: a separate run
+of the same native scripts and native-kit integration suite on a real macOS 14.0 Intel system is needed.
+The AR/IR/cross-build receipt alone is not the native-runtime proof. No private secrets or self-hosted
+runners are used on untrusted public PRs.

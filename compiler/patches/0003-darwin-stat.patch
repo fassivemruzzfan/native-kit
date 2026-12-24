@@ -1,0 +1,213 @@
+diff --git a/compiler/llvm/llvm_preamble_tests.blood b/compiler/llvm/llvm_preamble_tests.blood
+index a96e502..f633868 100644
+--- a/compiler/llvm/llvm_preamble_tests.blood
++++ b/compiler/llvm/llvm_preamble_tests.blood
+@@ -847,6 +847,36 @@ test "target_c_symbol_alias rewrites __errno_location to __errno on Android with
+     assert addr_rows.len() == 1 && addr_rows[0].key == "@__errno" && addr_rows[0].text == "@__errno = external global i8\n"
+ }
+ 
++test "Intel Darwin stat symbols select the SDK inode64 layout" {
++    let m = empty_module()
++    let memo = emit_memo(m)
++    for sym in ["stat", "lstat", "fstat", "fstatat"] {
++        let expected = "${sym}$$INODE64"
++        let sig = CSignature { symbol: sym.clone(), kind: FfiKind.Plain,
++            params: if sym == "fstat" { [CParam.Int { scalar: BirScalar.I32 }, CParam.Handle { nullable: false }] }
++                else if sym == "fstatat" { [CParam.Int { scalar: BirScalar.I32 }, CParam.CStr, CParam.Handle { nullable: false }, CParam.Int { scalar: BirScalar.I32 }] }
++                else { [CParam.CStr, CParam.Handle { nullable: false }] },
++            ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [] }
++        assert target_c_symbol_alias(LlvmTarget.X86_64MacOs, sym) == Option.Some(expected.clone())
++        for target in [LlvmTarget.Aarch64MacOs, .X86_64Linux, .Aarch64Linux] {
++            assert target_c_symbol_alias(target, sym) is Option.None
++        }
++        let decls: Vec<EmitRow> = []
++        collect_ccall_decls(m, mut memo, LlvmTarget.X86_64MacOs, sig.clone(), mut decls)?
++        assert row_lines(decls).any(|v| v.contains("@$expected("))
++        assert !row_lines(decls).any(|v| v.contains("@$sym("))
++        let addr_sig = cc_addr_sig(sym)
++        let addr_rows: Vec<EmitRow> = []
++        push_c_symbol_addr_decls(mut addr_rows, LlvmTarget.X86_64MacOs, [BirOp.CCall { dst: 0, errno: Option.None, sig: addr_sig.clone(), args: [] }])
++        assert addr_rows.len() == 1 && addr_rows[0].key == "@$expected"
++        let (c, fe, mem, module): (FnCtx, FnEmitter, EmitMemo, BirModule) = cc_missing_addr_ctx(LlvmTarget.X86_64MacOs)
++        let ir = ""
++        c_call(mut ir, mut fe, c, module, mut mem, 0, Option.None, addr_sig, [])?
++        assert ir.contains("ptrtoint ptr @$expected to i64")
++    }
++    assert target_c_symbol_alias(LlvmTarget.X86_64MacOs, "open") is Option.None
++}
++
+ test "emitter text sorts by byte order without dropping equal declarations" {
+     let decls: Vec<str> = ["é", "abc", "a", "", "aa", "a", "Z"]
+     assert sorted_text(decls) == ["", "Z", "a", "a", "aa", "abc", "é"]
+diff --git a/compiler/llvm/runtime/libc.blood b/compiler/llvm/runtime/libc.blood
+index 5baebad..06f9bae 100644
+--- a/compiler/llvm/runtime/libc.blood
++++ b/compiler/llvm/runtime/libc.blood
+@@ -34,14 +34,20 @@ pub fn target_errno_fn(t: LlvmTarget) -> str {
+     target_profile(t).errno_fn_name()
+ }
+ 
+-/// Rewrites a libc symbol name to its target equivalent when two OSes share `os_tag == 0`
+-/// (Android shares `os_tag` with Linux while Bionic exports `__errno` instead of glibc's
+-/// `__errno_location`). Returns `None` when no rewrite applies (zero allocation on the hot
+-/// path). // kaizen:allow-compat
++/// Maps libc names to the target's modern C ABI. Android shares Linux's OS tag but Bionic
++/// exports `__errno` instead of `__errno_location`. Intel Darwin's unsuffixed stat functions
++/// are the legacy inode32 ABI; SDK headers select the INODE64 entry points for the modern
++/// struct stat used by std.sys.CStat. arm64 Darwin has only the modern unsuffixed entry points.
++/// Returns None without allocation when no rewrite applies. // kaizen:allow-compat
+ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
+     if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
+         return Option.Some("__errno")
+     }
++    if t is LlvmTarget.X86_64MacOs {
++        if symbol == "stat" || symbol == "lstat" || symbol == "fstat" || symbol == "fstatat" {
++            return Option.Some("${symbol}$$INODE64")
++        }
++    }
+     Option.None
+ }
+ 
+diff --git a/std/fs_ops_tests.blood b/std/fs_ops_tests.blood
+index 931c4a3..762b002 100644
+--- a/std/fs_ops_tests.blood
++++ b/std/fs_ops_tests.blood
+@@ -529,6 +529,19 @@ test "DirFd open_dir_nofollow, open_dir_at_nofollow, fstatat, unlink_at and CSta
+         assert std.sys.stat_size(st_file) == 11i64
+         assert std.sys.stat_dev(st_file) != 0u64
+         assert std.sys.stat_nlink(st_file) == 1u64
++        // The Darwin SDK inode64 API must agree across all four stat calls.
++        let st_path: std.sys.CStat = std.os.lstat(f_path)?
++        let st_follow_path: std.sys.CStat = std.sys.zero_stat()
++        provide { std.os.FdAtSys } { let _ = std.os.FdAtSys.stat(f_path, mut st_follow_path)?; }
++        let fd: std.os.Fd = std.os.open(f_path, std.os.O_RDONLY, 0)?
++        defer std.os.close_quiet(move fd)
++        let st_fd: std.sys.CStat = fd.fstat()?
++        for other in [st_path, st_follow_path, st_fd] {
++            assert std.sys.stat_mode(other) == std.sys.stat_mode(st_file)
++            assert std.sys.stat_size(other) == 11i64
++            assert std.sys.stat_ino(other) == std.sys.stat_ino(st_file)
++            assert std.sys.stat_dev(other) == std.sys.stat_dev(st_file)
++        }
+         assert std.sys.stat_blocks(st_file) >= 0i64
+         let ct: std.os.Timespec = std.sys.stat_ctime(st_file)
+         assert ct.sec > 0i64 && ct.nsec >= 0i64 && ct.nsec < 1000000000i64
+diff --git a/std/rt/term_exit/abi.blood b/std/rt/term_exit/abi.blood
+index bc648b7..420401b 100644
+--- a/std/rt/term_exit/abi.blood
++++ b/std/rt/term_exit/abi.blood
+@@ -144,12 +144,9 @@ priv shareable extern service TermExitSigSys {
+ /// Non-signal-context POSIX calls for `fstat`, `isatty`, Linux `ioctl(TIOCGPTN)`, and `SIGPIPE`
+ /// draining (`sigtimedwait` on Linux, `sigwait` on Darwin).
+ ///
+-/// Binds bare `"fstat"` rather than `"fstat$INODE64"` because `prune_target_blocks` gates only on
+-/// `target_os()` (not `target_arch()`) and `aarch64-apple-darwin` does not export
+-/// `_fstat$INODE64`. On `x86_64-apple-darwin`, bare `_fstat` writes the legacy 120-byte
+-/// `_DARWIN_NO_64_BIT_INODE` `struct stat` (with 32-bit `st_ino` truncation), which
+-/// [[te_decode_stat_id]] decodes explicitly when `target_os() == 1` and `arch == TE_ARCH_X86_64`;
+-/// `aarch64-apple-darwin` bare `_fstat` writes the 144-byte 64-bit-inode layout.
++/// The compiler maps `fstat` to the modern INODE64 symbol on Intel macOS. The arm64
++/// symbol is unsuffixed. Both therefore fill the same 144-byte stat layout without
++/// truncating the inode; [[te_decode_stat_id]] uses that common Darwin layout.
+ @target(os: "linux", os: "macos")
+ priv shareable extern service TermExitAuxSys {
+     fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat";
+diff --git a/std/rt/term_exit/state.blood b/std/rt/term_exit/state.blood
+index c934b14..34a946d 100644
+--- a/std/rt/term_exit/state.blood
++++ b/std/rt/term_exit/state.blood
+@@ -577,23 +577,14 @@ priv fn te_has_peer_tty_ops(st: u64, me: u64) -> bool {
+ 
+ // ---- fd_stat_id capture & seqlock-protected owned fd identities (normal context only) ----
+ 
+-/// Decodes `(dev, ino, rdev, fmt)` from the raw 18-word buffer populated by bare `fstat(2)` for
+-/// `(target_os, arch)`. On `x86_64-apple-darwin`, bare `_fstat` writes the legacy 120-byte
+-/// `_DARWIN_NO_64_BIT_INODE` `struct stat` (`st_dev` i32 @ 0, `st_ino` u32 @ 4, `st_mode` u16 @ 8,
+-/// `st_rdev` i32 @ 20); `aarch64-apple-darwin` writes the 144-byte 64-bit-inode `struct stat`
+-/// (`st_dev` i32 @ 0, `st_mode` u16 @ 4, `st_ino` u64 @ 8, `st_rdev` i32 @ 24).
++/// Decodes `(dev, ino, rdev, fmt)` from the 18-word buffer filled by modern `fstat(2)`.
++/// On both Darwin architectures the 144-byte INODE64 `struct stat` has `st_dev` i32 @ 0,
++/// `st_mode` u16 @ 4, `st_ino` u64 @ 8, and `st_rdev` i32 @ 24.
+ @overflow(wrap)
+ priv fn te_decode_stat_id(target_os: u8, arch: u32, words: [i64; 18]) -> TeFdStatId {
+     let w0: u64 = words[0].to_u64()
+     if target_os == 1u8 {
+-        if arch == TE_ARCH_X86_64 {
+-            let dev: u64 = w0 & 0xffff_ffffu64
+-            let ino: u64 = (w0 >> 32u64) & 0xffff_ffffu64
+-            let mode: u16 = (words[1].to_u64() & 0xffffu64).to_u16()
+-            let rdev: u64 = (words[2].to_u64() >> 32u64) & 0xffff_ffffu64
+-            return TeFdStatId { dev, ino, rdev, fmt: (mode & TE_S_IFMT).to_u64(), ptyno: 0u32, has_ptyno: 0u32, ok: 1u32 }
+-        }
+-        if arch == TE_ARCH_AARCH64 {
++        if arch == TE_ARCH_X86_64 || arch == TE_ARCH_AARCH64 {
+             let dev: u64 = w0 & 0xffff_ffffu64
+             let mode: u16 = ((w0 >> 32u64) & 0xffffu64).to_u16()
+             let ino: u64 = words[1].to_u64()
+diff --git a/std/rt/term_exit/state_tests.blood b/std/rt/term_exit/state_tests.blood
+index bba0552..95a7772 100644
+--- a/std/rt/term_exit/state_tests.blood
++++ b/std/rt/term_exit/state_tests.blood
+@@ -79,31 +79,18 @@ test "term_exit: uc_sigmask lookup matches pinned Linux/Darwin offsets and rejec
+     assert te_uc_mask_for(2u8, TE_ARCH_X86_64) == (0u32, 0u32)
+ }
+ 
+-test "term_exit: te_decode_stat_id handles legacy 120-byte Intel Darwin and 64-bit layouts" {
+-    // Darwin x86_64 legacy _DARWIN_NO_64_BIT_INODE (dev@0:4, ino@4:4, mode@8:2, rdev@20:4)
+-    let dx: [i64; 18] = [0i64; 18]
+-    let dx_dev: u64 = 0x9ac1_0001u64 // negative int32_t bit pattern
+-    let dx_ino: u64 = 0x0000_c22fu64
+-    let dx_mode: u64 = 0x2190u64 // 020620 (S_IFCHR | 0620)
+-    let dx_rdev: u64 = 0x1000_0003u64
+-    dx[0] = (dx_dev | (dx_ino << 32u64)).to_i64()
+-    dx[1] = (dx_mode | (1u64 << 16u64) | (501u64 << 32u64)).to_i64()
+-    dx[2] = (20u64 | (dx_rdev << 32u64)).to_i64()
+-    dx[3] = 0x1122_3344_5566_7788u64.to_i64() // st_atimespec.tv_sec — must be ignored!
+-    let id_dx: TeFdStatId = te_decode_stat_id(1u8, TE_ARCH_X86_64, dx)
+-    assert id_dx.ok == 1u32
+-    assert id_dx.dev == dx_dev && id_dx.ino == dx_ino
+-    assert id_dx.fmt == TE_S_IFCHR.to_u64() && id_dx.rdev == dx_rdev
+-
+-    // Darwin arm64 144-byte (dev@0:4, mode@4:2, ino@8:8, rdev@24:4)
++test "term_exit: te_decode_stat_id handles modern Darwin64 and Linux layouts" {
++    // Darwin arm64 and Intel INODE64 (dev@0:4, mode@4:2, ino@8:8, rdev@24:4).
+     let da: [i64; 18] = [0i64; 18]
+-    da[0] = (0x0100_000eu64 | (0x11b0u64 << 32u64)).to_i64() // 010660 = S_IFIFO | 0660
++    da[0] = (0x8100_000eu64 | (0x11b0u64 << 32u64)).to_i64() // 010660 = S_IFIFO | 0660
+     da[1] = 0x1234_5678_9abc_def0u64.to_i64()
+     da[3] = 0x0000_0042u64.to_i64()
+-    let id_da: TeFdStatId = te_decode_stat_id(1u8, TE_ARCH_AARCH64, da)
+-    assert id_da.ok == 1u32
+-    assert id_da.dev == 0x0100_000eu64 && id_da.ino == 0x1234_5678_9abc_def0u64
+-    assert id_da.fmt == 0x1000u64 && id_da.rdev == 0x42u64
++    for arch in [TE_ARCH_X86_64, TE_ARCH_AARCH64] {
++        let id_da: TeFdStatId = te_decode_stat_id(1u8, arch, da)
++        assert id_da.ok == 1u32
++        assert id_da.dev == 0x8100_000eu64 && id_da.ino == 0x1234_5678_9abc_def0u64
++        assert id_da.fmt == 0x1000u64 && id_da.rdev == 0x42u64
++    }
+ 
+     // Linux x86_64 (dev@0:8, ino@8:8, mode@24:4, rdev@40:8)
+     let lx: [i64; 18] = [0i64; 18]
+@@ -126,7 +113,7 @@ test "term_exit: te_decode_stat_id handles legacy 120-byte Intel Darwin and 64-b
+     assert id_la.fmt == TE_S_IFCHR.to_u64() && id_la.rdev == 0x8805u64
+ 
+     // Unknown arch or non-POSIX fails closed
+-    assert te_decode_stat_id(1u8, TE_ARCH_UNKNOWN, dx).ok == 0u32
++    assert te_decode_stat_id(1u8, TE_ARCH_UNKNOWN, da).ok == 0u32
+     assert te_decode_stat_id(0u8, TE_ARCH_UNKNOWN, lx).ok == 0u32
+     assert te_decode_stat_id(2u8, TE_ARCH_X86_64, lx).ok == 0u32
+ }
+diff --git a/std/sys/fs/stat.blood b/std/sys/fs/stat.blood
+index d035211..dc0852e 100644
+--- a/std/sys/fs/stat.blood
++++ b/std/sys/fs/stat.blood
+@@ -5,7 +5,7 @@
+ namespace std;
+ 
+ /// `struct stat` as `std.sys.FsSys.lstat` fills it, kept as words because the field layout
+-/// differs by OS (144 bytes on arm64 macOS, x86_64 Linux, and wasm32-wasi); `std.sys.stat_*` read
++/// differs by OS (144 bytes on modern INODE64 macOS, x86_64 Linux, and wasm32-wasi); `std.sys.stat_*` read
+ /// it at the build target's offsets.
+ @derive(Copy)
+ @repr(C)

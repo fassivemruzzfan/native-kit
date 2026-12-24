@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Rebuild the complete upstream Blood compiler with this fork's portability patches.
+# Never executes an ARM binary on Intel or a cross-built Intel binary on ARM.
+set -euo pipefail
+export LC_ALL=C
+here=$(cd "$(dirname "$0")" && pwd -P)
+readonly REV=932e591be5ac93db64bb9fdc52c7ca8322485431
+readonly UPSTREAM=https://github.com/anomalyco/blood.git
+die() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
+usage() {
+    cat >&2 <<'USAGE'
+Usage:
+  bash compiler/bootstrap.sh cross-arm WORK
+     Apple Silicon macOS 15+: verified upstream seed -> patched host compiler
+     -> x86_64 Darwin 14.0 seed, at WORK/transfer/blood-x86_64.tar.gz.
+  bash compiler/bootstrap.sh emit-linux WORK
+     Linux x86_64: verified upstream seed -> patched host compiler -> portable
+     Intel Darwin 14.0 IR archive, at WORK/transfer/blood-x86_64-ir.tar.gz.
+  bash compiler/bootstrap.sh link-ir IR_ARCHIVE WORK
+     Intel macOS 14+: link transferred IR into a seed at
+     WORK/transfer/blood-x86_64.tar.gz.
+  bash compiler/bootstrap.sh native SEED_ARCHIVE WORK
+     Intel macOS 14+: seed -> self-build -> seal std store -> run clean-room
+     compiler tests and install Blood + blood-dev at WORK/install.
+Every WORK is a new/empty directory so no prior object cache can pass a test.
+USAGE
+    exit 2
+}
+# Explicitly avoid developer caches and injected git credentials. As upstream,
+# build-from-source seed downloads use the SHA-256 checks in seed.json.
+export BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
+export BLOOD_THREADS=${BLOOD_THREADS:-1} BLOOD_JOBS=${BLOOD_JOBS:-1}
+export BLOOD_LTO=off COPYFILE_DISABLE=1
+unset BLOOD_PGO_GENERATE BLOOD_PGO_USE LLVM_PROFILE_FILE BLOOD_QUERY_V2 B2_QUERY_V2
+new_work() {
+    mkdir -p "$1"
+    work=$(cd "$1" && pwd -P)
+    [[ -z "$(ls -A "$work")" ]] || die "work directory must be empty: $work"
+}
+intel_host() {
+    [[ "$(uname -sm)" = "Darwin x86_64" ]] || die "needs native Intel macOS"
+    [[ "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1 ]] || die "Rosetta is not a native Intel host"
+    osver=$(sw_vers -productVersion)
+    [[ "${osver%%.*}" -ge 14 ]] || die "macOS 14 or newer is required"
+    printf 'native host: %s %s\n' "$(uname -sm)" "$osver"
+    export MACOSX_DEPLOYMENT_TARGET=14.0 BLOOD_CPU=generic
+}
+prepare_source() {
+    src="$work/source"
+    mkdir "$src"
+    git -C "$src" init -q
+    git -C "$src" remote add origin "$UPSTREAM"
+    GIT_TERMINAL_PROMPT=0 git -C "$src" fetch --quiet --depth=1 --no-tags origin "$REV"
+    git -C "$src" checkout --quiet --detach FETCH_HEAD
+    [[ "$(git -C "$src" rev-parse HEAD)" = "$REV" ]] || die "source pin drifted"
+    shopt -s nullglob
+    patches=("$here"/patches/*.patch)
+    [[ ${#patches[@]} -ge 2 ]] || die "missing compiler portability patches"
+    for patch in "${patches[@]}"; do
+        printf 'Apply %s\n' "${patch##*/}"
+        git -C "$src" apply --check "$patch"
+        git -C "$src" apply "$patch"
+    done
+    (cd "$src" && sh tools/stage-bootstrap-ws.sh "$work/bootstrap-ws")
+    boot="$work/bootstrap-ws"
+}
+build_host_compiler() {
+    # A seed from a previous release cannot be assumed to implement the x64
+    # port. First build the patched compiler for its own native host.
+    local platform=$1
+    local seed="$work/seed"
+    unset MACOSX_DEPLOYMENT_TARGET BLOOD_CPU
+    (cd "$src"; BLOOD_RELEASE_REPO=anomalyco/blood BLOOD_SEED_DIR="$seed" GITHUB_PATH= GH_TOKEN= GITHUB_TOKEN= bash .github/release/seed.sh "$platform")
+    "$seed/blood" --version
+    (cd "$boot" && "$seed/blood" --db "$work/host-db" build --dev blood.drive.main -o "$work/blood-host")
+    "$work/blood-host" --version
+}
+pack_seed() {
+    local bin=$1
+    mkdir "$work/transfer"
+    mkdir "$work/seed-payload"
+    cp "$bin" "$work/seed-payload/blood"
+    chmod +x "$work/seed-payload/blood"
+    bash "$here/verify-macho.sh" "$work/seed-payload/blood"
+    printf '%s\n' "$REV" > "$work/seed-payload/UPSTREAM_REV"
+    # Keep executable mode intact across Actions artifact uploads.
+    tar -C "$work/seed-payload" -czf "$work/transfer/blood-x86_64.tar.gz" blood UPSTREAM_REV
+    (cd "$work/transfer" && shasum -a 256 blood-x86_64.tar.gz > SHA256SUMS.txt)
+}
+verify_seed_archive() {
+    local arc=$1
+    local parent
+    parent=$(cd "$(dirname "$arc")" && pwd -P)
+    arc="$parent/$(basename "$arc")"
+    [[ -f "$arc" && -f "$parent/SHA256SUMS.txt" ]] || die "archive or SHA256SUMS.txt is missing"
+    local expected actual
+    expected=$(awk -v name="$(basename "$arc")" '$2 == name {print $1}' "$parent/SHA256SUMS.txt")
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "missing or ambiguous archive hash"
+    actual=$(shasum -a 256 "$arc" | awk '{print $1}')
+    [[ "$actual" = "$expected" ]] || die "archive hash mismatch"
+    archive="$arc"
+}
+[[ $# -ge 2 ]] || usage
+case "$1" in
+    cross-arm)
+        [[ $# -eq 2 ]] || usage
+        [[ "$(uname -sm)" = "Darwin arm64" ]] || die "cross-arm needs native Apple Silicon macOS"
+        [[ $(sw_vers -productVersion | cut -d. -f1) -ge 15 ]] || die "the upstream ARM seed needs macOS 15+"
+        new_work "$2"
+        prepare_source
+        build_host_compiler macos-arm64
+        export MACOSX_DEPLOYMENT_TARGET=14.0 BLOOD_CPU=generic
+        # Release path uses upstream LLVM cross backend. Do not use native
+        # --dev backend for cross architecture.
+        (cd "$boot" && "$work/blood-host" --db "$work/cross-db" build --target macos-x64 --opt 1 blood.drive.main -o "$work/blood-x86_64")
+        pack_seed "$work/blood-x86_64"
+        ;;
+    emit-linux)
+        [[ $# -eq 2 ]] || usage
+        [[ "$(uname -sm)" = "Linux x86_64" ]] || die "emit-linux needs Linux x86_64"
+        new_work "$2"
+        prepare_source
+        build_host_compiler linux-x86_64
+        export MACOSX_DEPLOYMENT_TARGET=14.0 BLOOD_CPU=generic
+        (cd "$boot" && "$work/blood-host" --db "$work/emit-db" build --emit-ir --target macos-x64 blood.drive.main -o "$work/ir")
+        grep -qx 'target: x86_64-apple-darwin' "$work/ir/MANIFEST.txt"
+        grep -E '^cflags:.*--target=x86_64-apple-macosx14\.0([. ]|$)' "$work/ir/MANIFEST.txt"
+        grep -Eq '^[0-9]{4}-[^ ]+\.ll [0-9]' "$work/ir/MANIFEST.txt"
+        test -s "$work/ir/bootstrap.sh"
+        printf '%s\n' "$REV" > "$work/ir/UPSTREAM_REV"
+        mkdir "$work/transfer"
+        tar -C "$work" -czf "$work/transfer/blood-x86_64-ir.tar.gz" ir
+        (cd "$work/transfer" && sha256sum blood-x86_64-ir.tar.gz > SHA256SUMS.txt)
+        ;;
+    link-ir)
+        [[ $# -eq 3 ]] || usage
+        intel_host
+        verify_seed_archive "$2"
+        new_work "$3"
+        tar -xzf "$archive" -C "$work"
+        test "$(cat "$work/ir/UPSTREAM_REV")" = "$REV"
+        grep -qx 'target: x86_64-apple-darwin' "$work/ir/MANIFEST.txt"
+        grep -E '^cflags:.*--target=x86_64-apple-macosx14\.0([. ]|$)' "$work/ir/MANIFEST.txt"
+        # The emitted script is produced by the pinned and checked-out compiler,
+        # contains all its listed IR/native sources, and links with Clang alone.
+        (cd "$work/ir" && CC="$(xcrun --find clang)" JOBS="$BLOOD_JOBS" sh bootstrap.sh)
+        pack_seed "$work/ir/blood0"
+        ;;
+    native)
+        [[ $# -eq 3 ]] || usage
+        intel_host
+        verify_seed_archive "$2"
+        new_work "$3"
+        mkdir "$work/intel-seed"
+        tar -xzf "$archive" -C "$work/intel-seed"
+        test "$(cat "$work/intel-seed/UPSTREAM_REV")" = "$REV"
+        seed="$work/intel-seed/blood"
+        chmod +x "$seed"
+        codesign --force --sign - --timestamp=none "$seed"
+        bash "$here/verify-macho.sh" "$seed"
+        "$seed" --version
+        prepare_source
+        mkdir "$work/install"
+        blood="$work/install/blood"
+        (cd "$boot" && BLOOD_QUERY_PROFILE=1 "$seed" --db "$work/self-db" --json build blood.drive.main -o "$blood") > "$work/self-build.json"
+        cat "$work/self-build.json"
+        jq -e '.ok == true and .route == "query-v2"' "$work/self-build.json" >/dev/null
+        codesign --force --sign - --timestamp=none "$blood"
+        codesign --verify --strict "$blood"
+        bash "$here/verify-macho.sh" "$blood"
+        "$blood" --version
+        (cd "$boot" && "$blood" --db "$work/std-db" build --std-store "$work/install/std-store")
+        test -s "$work/install/std-store/sysroot.k2"
+        # Companion developer tool: same minimal workspace as upstream release.
+        mkdir -p "$work/bdev-ws/pkg" "$work/bdev-ws/apps"
+        cp -R "$src/std" "$work/bdev-ws/std"
+        cp -R "$src/pkg/binfmt" "$src/pkg/tar" "$work/bdev-ws/pkg/"
+        cp -R "$src/apps/bdev" "$work/bdev-ws/apps/bdev"
+        printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$work/bdev-ws/workspace.blood"
+        (cd "$work/bdev-ws" && "$blood" --db "$work/bdev-db" build bdev.main -o "$work/install/blood-dev")
+        codesign --force --sign - --timestamp=none "$work/install/blood-dev"
+        codesign --verify --strict "$work/install/blood-dev"
+        bash "$here/verify-macho.sh" "$work/install/blood-dev"
+        "$work/install/blood-dev" --version
+        cp "$src/LICENSE" "$src/UNICODE-LICENSE.txt" "$src/THIRD-PARTY-NOTICES.md" "$work/install/"
+        printf '%s\n' "$REV" > "$work/install/UPSTREAM_REV"
+        # Gate the portable package outside the compiler checkout, not against
+        # a stale stage1 executable or a source checkout's std/.
+        mkdir "$work/clean"
+        unset BLOOD_STD_STORE
+        (cd "$work/clean"; sh "$src/tools/check-packaged-std.sh" "$blood"; "$blood" new hello)
+        (cd "$work/clean/hello"
+            "$blood" --json check | jq -e '.ok and .route == "query-v2"'
+            "$blood" test
+            "$blood" build hello.main -o hello
+            bash "$here/verify-macho.sh" hello
+            test "$(./hello)" = "hello from hello"
+        )
+        printf 'Native compiler and std store verified on %s\n' "$(sw_vers -productVersion)"
+        ;;
+    *) usage ;;
+esac
