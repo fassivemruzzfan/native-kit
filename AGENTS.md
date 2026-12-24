@@ -52,6 +52,6 @@ Give the domain a Blood package with `tools()` and `validate()`. List it in `wor
 
 ## Reproduce results
 
-Use an Apple Silicon Mac with a logged-in GUI session. See [build prerequisites](README.md#build-and-verify). `make check` runs Blood check and lint. `make test` builds adapters, runs uncached release tests and exercises the real runtime. `make package` extracts the ZIP to a new directory and runs client checks before publishing. `make verify` runs both paths.
+Use a native Mac with a logged-in GUI session. For Intel, bootstrap the pinned full compiler port first (see [compiler README](compiler/README.md)); a macOS 15 Intel test and a 14.0 deployment load command do not establish Sonoma runtime compatibility. See [build prerequisites](README.md#build-and-verify). `make check` runs Blood check and lint. `make test` builds adapters, runs uncached release tests and exercises the real runtime. `make package` extracts the ZIP to a new directory and runs client checks before publishing. `make verify` runs both paths.
 
 Run `make bench` for performance work. It overwrites `bench/receipts.json`. Update [BENCHMARKS.md](BENCHMARKS.md) from the same run. Keep fresh launch, blank-tab setup, prepared navigation and repeat capture separate. Report pixel checks, memory and codec quality alongside latency changes.

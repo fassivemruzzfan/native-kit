@@ -11,9 +11,13 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 sh "$src/tools/check-release-tarball.sh" --strict --name blood --target macos-x64 "$arc"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/native-kit-roundtrip.XXXXXXXX")
 trap 'chmod -R u+rwX "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT
-mkdir "$tmp/unpack" "$tmp/home" "$tmp/empty"
-tar -xzf "$arc" -C "$tmp/unpack"
+mkdir "$tmp/home" "$tmp/empty"
 st="$tmp/unpack"
+python3 "$here/install-intel.py" "$arc" "$st"
+if python3 "$here/install-intel.py" "$arc" "$st" >"$tmp/reinstall.log" 2>&1; then
+    echo 'installer replaced an existing destination' >&2; exit 1
+fi
+grep -F 'destination must not exist' "$tmp/reinstall.log" >/dev/null
 for f in LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt UPSTREAM_REV \
     share/skill/SKILL.md share/skill/.version share/skill/std.sig share/skill/pkg.sig \
     share/migrations/UPGRADE.md share/migrations/api-diff.txt std-store/sysroot.k2; do

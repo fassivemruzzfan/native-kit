@@ -1,0 +1,6 @@
+Package {
+    name: "intelabi"
+    src: "src"
+    caps: [.Fs, .Scheduler]
+    ffi: Ffi { symbols: ["probe_*"] }
+}

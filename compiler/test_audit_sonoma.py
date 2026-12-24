@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
 from pathlib import Path
 import shutil
 import sys
@@ -54,6 +55,12 @@ class Controls(unittest.TestCase):
         (sdk / 'System/Library/Frameworks').mkdir(parents=True)
         config = dict(Version=ver, CanonicalName='macosx' + ver, SupportedTargets={'macosx': {'Archs': ['x86_64']}})
         (sdk / 'SDKSettings.json').write_text(json.dumps(config))
+        # Synthetic identity only: the library exports below remain entirely invented.
+        coreservices = sdk / 'System/Library/CoreServices'
+        coreservices.mkdir(parents=True)
+        (coreservices / 'SystemVersion.plist').write_bytes(plistlib.dumps({
+            'ProductBuildVersion': '23A334' if ver == '14.0' else 'other-fixture',
+        }))
         for stem, exports in dict(libFixture=['_fixture_ok'] + (['_future'] if ver == '14.4' else []),
                                   libOther=['_other', '_future'], libSystem=['_unused_system'],
                                   libobjc=['_unused_objc']).items():
@@ -115,6 +122,22 @@ class Controls(unittest.TestCase):
             self.audit([bad], self.base)
         with self.assertRaisesRegex(A.AuditError, 'exact macosx14.0'):
             self.audit([bad], self.later)
+
+    def test_prerelease_missing_and_wrong_build_identity(self):
+        metadata = self.base / 'System/Library/CoreServices/SystemVersion.plist'
+        A.sdk_metadata(self.base)
+        for build in ('23A5326c', '23A344', '15A240d', None):
+            with self.subTest(build=build):
+                payload = {'ProductBuildVersion': build} if build else {}
+                metadata.write_bytes(plistlib.dumps(payload))
+                with self.assertRaisesRegex(A.AuditError, 'final macOS 14.0 SDK build 23A334'):
+                    A.sdk_metadata(self.base)
+        metadata.write_bytes(b'<broken')
+        with self.assertRaisesRegex(A.AuditError, 'invalid macOS SDK build metadata'):
+            A.sdk_metadata(self.base)
+        metadata.unlink()
+        with self.assertRaisesRegex(A.AuditError, 'missing macOS SDK build metadata'):
+            A.sdk_metadata(self.base)
 
     def test_force_load_catches_unused_member(self):
         self.dylib('member', ['_fixture_ok'], [self.f])

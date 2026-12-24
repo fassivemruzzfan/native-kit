@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from xml.parsers.expat import ExpatError
 
 
 class AuditError(ValueError):
@@ -245,6 +246,16 @@ def sdk_metadata(sdk):
          f"exact macosx14.0 SDK required; found {d.get('CanonicalName')}, version {d.get('Version')}")
     targets = d.get('SupportedTargets', {}).get('macosx', {})
     need('x86_64' in targets.get('Archs', []), 'SDK does not declare macosx x86_64 support')
+    # Marketing version and canonical name are shared by beta Sonoma SDKs.
+    # This is the build *inside the SDK*, not the Xcode or host macOS build.
+    build_file = sdk / 'System/Library/CoreServices/SystemVersion.plist'
+    need(build_file.is_file(), 'missing macOS SDK build metadata (SystemVersion.plist)')
+    try:
+        release = plistlib.loads(build_file.read_bytes())
+    except (ValueError, TypeError, plistlib.InvalidFileException, ExpatError) as exc:
+        raise AuditError('invalid macOS SDK build metadata (SystemVersion.plist)') from exc
+    build = release.get('ProductBuildVersion') if isinstance(release, dict) else None
+    need(build == '23A334', f'final macOS 14.0 SDK build 23A334 required; found {build!r}')
 
 
 def command(args, env=None):

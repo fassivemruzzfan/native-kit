@@ -1,0 +1,160 @@
+diff --git a/compiler/comptime/pipeline.blood b/compiler/comptime/pipeline.blood
+index c500d74..e68bd75 100644
+--- a/compiler/comptime/pipeline.blood
++++ b/compiler/comptime/pipeline.blood
+@@ -1,4 +1,4 @@
+-/// Native Resident LLVM comptime execution (opt-in on Linux x86-64, macOS arm64, and Windows
++/// Native Resident LLVM comptime execution (opt-in on Linux x86-64, macOS x86-64/arm64, and Windows
+ /// x86-64): by default compile-time code runs on the BIR VM (`Mode.Vm`) without probing or loading
+ /// cached Resident libraries, keeping the native-comptime closure (`identity.comptime`) out of
+ /// default K2 stage domains. `BLOOD_COMPTIME_NATIVE=1` selects `Mode.Native` and builds a missing
+@@ -6,10 +6,10 @@
+ /// `BLOOD_COMPTIME_NATIVE=0` (or any value other than `1`) keeps the VM, and
+ /// `BLOOD_COMPTIME_DIFF=1` builds and runs the VM and native side by side where supported by the
+ /// evaluated code and rejects mismatched outcomes (`comptime_derive`, and the query's staged
+-/// constants). Unsupported hosts (Linux arm64, Intel macOS, Windows arm64, and WASM, where
++/// constants). Unsupported hosts (Linux arm64, Windows arm64, and WASM, where
+ /// `host_llvm_target()` is `None`) always run the VM. One native run (`comptime_exec`) is one
+ /// Resident library (`compile_comptime_lib`) the worker loads and runs (`RunWire`); only the
+-/// worker's transport, library loader and link flags differ across the three supported hosts.
++/// worker's transport, library loader and link flags differ across the supported hosts.
+ /// Step (`max_steps`), heap-allocation (`max_heap_allocs`), and buffer-copy (`max_buffer_copies`)
+ /// budgets are merged into the entry (`merge_entry_budget`) and metered natively. Custom
+ /// `Budget.max_bytes != VM_MAX_BYTES` is rejected as `Gap`; the VM's default 64 MiB `VM_MAX_BYTES`
+@@ -74,8 +74,8 @@ pub fn comptime_mode_of(diff: str, native: str) -> Mode {
+ }
+ 
+ /// This process's comptime mode, from the startup environment snapshot. Supported hosts (Linux
+-/// x86-64, macOS arm64, Windows x86-64) honor both spellings alike; any host where
+-/// `host_llvm_target()` is `None` (Linux arm64, Intel macOS, Windows arm64, WASM) always runs the VM.
++/// x86-64, macOS x86-64/arm64, Windows x86-64) honor both spellings alike; any host where
++/// `host_llvm_target()` is `None` (Linux arm64, Windows arm64, WASM) always runs the VM.
+ pub fn comptime_mode() -> Mode {
+     if host_llvm_target() is Option.None { return Mode.Vm }
+     let (diff, native) = provide { std.sys.Env.Snapshot } {
+diff --git a/compiler/comptime/wire_tests.blood b/compiler/comptime/wire_tests.blood
+index 94b5b4b..ff4116c 100644
+--- a/compiler/comptime/wire_tests.blood
++++ b/compiler/comptime/wire_tests.blood
+@@ -2197,13 +2197,9 @@ test "freeing Str and Buf slots zeroes each 24-byte header so retry never frees
+ }
+ 
+ /// Whether this host builds `wt_count_heap` (as `worker_tests.blood`'s Resident fixture: Linux
+-/// x86-64 and macOS arm64, with the host `clang`).
++/// x86-64 and macOS x86-64/arm64, with the host `clang`).
+ priv fn wt_count_heap_host() -> bool {
+-    match wx_host_target() {
+-        .Some(.Aarch64) => std.os.target_os() == 1u8,
+-        .Some(.X86_64) => std.os.target_os() == 0u8,
+-        .None => false,
+-    }
++    (std.os.target() is .MacOs | .Linux) && host_llvm_target() is .Some(_)
+ }
+ 
+ /// A C heap that counts, shaped like a comptime library's `blood_comptime_alloc` (`cnt_alloc`)
+@@ -2251,7 +2247,8 @@ uint64_t cnt_drain(void) { uint64_t n = nlive; while (nlive) free(live[--nlive])
+     let .Some(clang) = el_resolved_clang() else { return .None }
+     let cmd = std.sys.command(clang)
+     cmd.args = if is_mac {
+-        ["-shared", "-fPIC", "-O0", "-mmacosx-version-min=15.0", "-o", lib.clone(), src.clone()]
++        let floor = if host_llvm_target() is .Some(.X86_64MacOs) { "-mmacosx-version-min=14.0" } else { "-mmacosx-version-min=15.0" }
++        ["-shared", "-fPIC", "-O0", floor, "-o", lib.clone(), src.clone()]
+     } else {
+         ["-shared", "-fPIC", "-O0", "-o", lib.clone(), src.clone()]
+     }
+diff --git a/compiler/comptime/worker_tests.blood b/compiler/comptime/worker_tests.blood
+index 04fd25e..93fa853 100644
+--- a/compiler/comptime/worker_tests.blood
++++ b/compiler/comptime/worker_tests.blood
+@@ -10,11 +10,9 @@ priv extern service TestWkSys {
+ }
+ 
+ priv fn wt_host_llvm() -> Option<compiler.LlvmTarget> {
+-    match wx_host_target() {
+-        .Some(.Aarch64) => if std.os.target_os() == 1u8 { .Some(.Aarch64MacOs) } else { .None },
+-        .Some(.X86_64) => if std.os.target_os() == 0u8 { .Some(.X86_64Linux) } else { .None },
+-        .None => .None,
+-    }
++    // These fixtures use Unix sockets, fork and POSIX dylibs. Use the real worker
++    // host selector on Unix so Intel Macs cannot silently skip LoadLib/RunWire.
++    if std.os.target() is .MacOs | .Linux { host_llvm_target() } else { .None }
+ }
+ 
+ /// One `RunWire` of a `Unit -> Unit` entry under `key`, decoded.
+@@ -110,7 +108,8 @@ uint64_t blood_comptime_free_buf(uint64_t p, uint64_t cap, uint64_t stride) { (v
+     if (try std.sys.Fs.write(src, std.bytes.of_str(code))).is_err() { return .None }
+     let cmd = std.sys.command(clang)
+     cmd.args = if is_mac {
+-        ["-shared", "-fPIC", "-O0", "-mmacosx-version-min=15.0", "-o", lib.clone(), src.clone()]
++        let floor = if host_llvm_target() is .Some(.X86_64MacOs) { "-mmacosx-version-min=14.0" } else { "-mmacosx-version-min=15.0" }
++        ["-shared", "-fPIC", "-O0", floor, "-o", lib.clone(), src.clone()]
+     } else {
+         ["-shared", "-fPIC", "-O0", "-o", lib.clone(), src.clone()]
+     }
+diff --git a/compiler/comptime/wx.blood b/compiler/comptime/wx.blood
+index 59966d6..2de788e 100644
+--- a/compiler/comptime/wx.blood
++++ b/compiler/comptime/wx.blood
+@@ -39,16 +39,23 @@ priv extern service WxCallSys {
+     @indirect fn call2(fp: u64, a0: u64, a1: u64) -> u64
+ }
+ 
++/// Mach-O resident libraries use the ABI of the process that loads them. Both supported
++/// Mac process architectures use the same verified-dylib worker transport, not writable JIT pages.
++priv fn wx_darwin_host(cpu: Option<std.os.CpuArch>) -> Option<compiler.ObjTarget> {
++    match cpu {
++        .Some(.Aarch64) => .Some(.Aarch64),
++        .Some(.X86_64) => .Some(.X86_64),
++        .None => .None,
++    }
++}
++
+ /// The supported `(OS, executing-process ISA)` pair for this host, or `None` when native comptime
+-/// execution is unsupported on the current platform (WASM, Intel macOS, Linux ARM64, Windows ARM64).
++/// execution is unsupported on the current platform (WASM, Linux ARM64, Windows ARM64).
+ /// On Windows, queries `GetSystemInfo` (executing process ISA, not native host hardware under
+ /// emulation) rather than `std.os.host_arch()` which returns `None` on Windows.
+ pub fn wx_host_target() -> Option<compiler.ObjTarget> {
+     if std.os.target() == std.os.Os.MacOs {
+-        return match std.os.host_arch_raw() {
+-            Option.Some(.Aarch64) => Option.Some(compiler.ObjTarget.Aarch64),
+-            Option.Some(.X86_64) | Option.None => Option.None,
+-        }
++        return wx_darwin_host(std.os.host_arch_raw())
+     }
+     if std.os.target() == std.os.Os.Linux {
+         return match std.os.host_arch_raw() {
+diff --git a/compiler/comptime/wx_tests.blood b/compiler/comptime/wx_tests.blood
+index 3611569..1e69b97 100644
+--- a/compiler/comptime/wx_tests.blood
++++ b/compiler/comptime/wx_tests.blood
+@@ -1,6 +1,16 @@
+ /// Tests for the comptime worker's library handles and indirect call boundary.
+ namespace blood.comptime;
+ 
++test "Darwin native comptime selects the executing Intel or Apple Silicon worker ABI" {
++    assert wx_darwin_host(.Some(.X86_64)) is .Some(.X86_64)
++    assert wx_darwin_host(.Some(.Aarch64)) is .Some(.Aarch64)
++    assert wx_darwin_host(.None) is .None
++    if std.os.target() is .MacOs && std.os.host_arch_raw() is .Some(.X86_64) {
++        assert host_llvm_target() is .Some(.X86_64MacOs)
++        assert host_triple_of(.X86_64MacOs) == "x86_64-apple-darwin"
++    }
++}
++
+ test "wx library handles validate names, resolve symbols, and round-trip raw slots" {
+     assert (try wx_call0(0u64)) is .Err(.Invalid(_))
+     assert (try wx_call2(0u64, 1u64, 2u64)) is .Err(.Invalid(_))
+diff --git a/docs/compiler-workflow.md b/docs/compiler-workflow.md
+index a5e576d..44c4c7b 100644
+--- a/docs/compiler-workflow.md
++++ b/docs/compiler-workflow.md
+@@ -52,7 +52,7 @@ blood load --stage-only .
+ - **New syntax waits for a release.** `std/` and `compiler/` must build with the older compiler pinned
+   in `.github/release/seed.json`, so a feature you add today can't be used there until the next
+   release is pinned.
+-- **Compile-time code** runs in the interpreter by default. On Linux x86-64, macOS arm64 and Windows
++- **Compile-time code** runs in the interpreter by default. On Linux x86-64, macOS x86-64/arm64 and Windows
+   x86-64, `BLOOD_COMPTIME_NATIVE=1` runs supported code natively (reusing or building a cached
+   library), `BLOOD_COMPTIME_NATIVE=0` (or any value other than `1`) interprets, and
+   `BLOOD_COMPTIME_DIFF=1` (which wins) runs supported code both ways and rejects mismatched outcomes.

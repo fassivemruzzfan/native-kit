@@ -1,0 +1,65 @@
+namespace intelabi;
+
+@repr(C) @derive(Copy)
+pub struct Mixed { pub tag: i64, pub value: f64 }
+
+@repr(C) @derive(Copy)
+pub struct Wide { pub tag: i64, pub value: f64, pub tail: u64 }
+
+@repr(C) @derive(Copy)
+pub struct Words { pub lo: u64, pub hi: u64 }
+
+priv extern service Oracle {
+    fn mixed(move m: Mixed) -> Mixed = "probe_c_mixed";
+    fn wide(move w: Wide) -> Wide = "probe_c_wide";
+    fn variadic(cookie: i32, ...a: i32, b: i32, c: f64, d: f64) -> i32 = "probe_c_variadic";
+    fn call(cb: std.ffi.CFn<fn(move Mixed, i32) -> Mixed>, move m: Mixed, k: i32) -> Mixed = "probe_c_call";
+    @c_symbol("probe_cb") fn callback() -> std.ffi.CFn<fn(move Mixed, i32) -> Mixed>;
+}
+
+// These records cross both import and export boundaries. One uses a GPR and an
+// XMM register. The 24-byte one uses byval memory and a hidden result pointer.
+@export("probe_mixed")
+pub fn mixed(move m: Mixed) -> Mixed {
+    provide { Oracle } {
+        let n = Oracle.mixed(m)
+        Mixed { tag: n.tag + 19i64, value: n.value * 3.0f64 }
+    }
+}
+
+@export("probe_wide")
+pub fn wide(move w: Wide) -> Wide {
+    provide { Oracle } {
+        let n = Oracle.wide(w)
+        Wide { tag: n.tag - 23i64, value: n.value * 4.0f64, tail: n.tail ^ 0xABCDu64 }
+    }
+}
+
+// Only one GPR remains after the fifth integer. The two-word aggregate must
+// spill as a whole and leave the last register for the trailing integer.
+@export("probe_spill")
+pub fn spill(a: u64, b: u64, c: u64, d: u64, e: u64, move w: Words, last: u64) -> u64 {
+    a + b * 2u64 + c * 3u64 + d * 5u64 + e * 7u64 + w.lo * 11u64 + w.hi * 13u64 + last * 17u64
+}
+
+@export("probe_variadic")
+pub fn variadic(a: i8, b: u16, c: f32, d: f64) -> i32 {
+    provide { Oracle } { Oracle.variadic(731i32, a.to_i32(), b.to_i32(), c.to_f64(), d) }
+}
+
+@c_fn("probe_cb")
+pub fn callback(move m: Mixed, k: i32) -> Mixed {
+    Mixed { tag: m.tag + k.to_i64(), value: m.value - k.to_f64() }
+}
+
+@export("probe_callback")
+pub fn call(move m: Mixed, k: i32) -> Mixed {
+    provide { Oracle } { Oracle.call(Oracle.callback(), m, k) }
+}
+
+// Out-of-range is a recoverable language bounds failure at the embedding boundary.
+@export("probe_index")
+pub fn indexed(i: u64) -> u64 {
+    let values: Vec<u64> = [13u64, 29u64, 41u64]
+    values[i]
+}

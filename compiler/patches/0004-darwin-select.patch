@@ -1,0 +1,46 @@
+diff --git a/compiler/llvm/llvm_preamble_tests.blood b/compiler/llvm/llvm_preamble_tests.blood
+index f633868..fd84ab7 100644
+--- a/compiler/llvm/llvm_preamble_tests.blood
++++ b/compiler/llvm/llvm_preamble_tests.blood
+@@ -847,6 +847,26 @@ test "target_c_symbol_alias rewrites __errno_location to __errno on Android with
+     assert addr_rows.len() == 1 && addr_rows[0].key == "@__errno" && addr_rows[0].text == "@__errno = external global i8\n"
+ }
+ 
++test "Intel Darwin terminal select uses the modern sub-millisecond timeout ABI" {
++    let symbol = "select"
++    let expected = "select$$1050"
++    assert target_c_symbol_alias(.X86_64MacOs, symbol) == .Some(expected.clone())
++    for t in [LlvmTarget.Aarch64MacOs, .X86_64Linux, .Aarch64Linux] {
++        assert target_c_symbol_alias(t, symbol) is .None
++    }
++    assert target_c_symbol_alias(.X86_64MacOs, "select$$DARWIN_EXTSN") is .None
++    let m = empty_module()
++    let memo = emit_memo(m)
++    let sig = CSignature { symbol: symbol.clone(), kind: FfiKind.Plain,
++        params: [CParam.Int { scalar: BirScalar.I32 }, CParam.Handle { nullable: true },
++            CParam.Handle { nullable: true }, CParam.Handle { nullable: true }, CParam.Handle { nullable: true }],
++        ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: .None, callbacks: [] }
++    let decls: Vec<EmitRow> = []
++    collect_ccall_decls(m, mut memo, .X86_64MacOs, sig, mut decls)?
++    assert row_lines(decls).any(|v| v.contains("@$expected("))
++    assert !row_lines(decls).any(|v| v.contains("@select("))
++}
++
+ test "Intel Darwin stat symbols select the SDK inode64 layout" {
+     let m = empty_module()
+     let memo = emit_memo(m)
+diff --git a/compiler/llvm/runtime/libc.blood b/compiler/llvm/runtime/libc.blood
+index 06f9bae..c8d6e53 100644
+--- a/compiler/llvm/runtime/libc.blood
++++ b/compiler/llvm/runtime/libc.blood
+@@ -47,6 +47,10 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
+         if symbol == "stat" || symbol == "lstat" || symbol == "fstat" || symbol == "fstatat" {
+             return Option.Some("${symbol}$$INODE64")
+         }
++        // Darwin LP64's ordinary, cancelable select is the POSIX 10.5 ABI. On Intel
++        // the unversioned entry rounds 1..9999 us to 10 ms (including terminal restore
++        // retries); arm64 has only the modern ABI. Keep explicit extension names intact.
++        if symbol == "select" { return Option.Some("select$$1050") }
+     }
+     Option.None
+ }

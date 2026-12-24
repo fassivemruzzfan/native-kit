@@ -294,3 +294,47 @@ index f308b70..ff0ad18 100644
                  addr,
                  expected.to_u64(),
                  4,
+diff --git a/std/rt/futex_tests.blood b/std/rt/futex_tests.blood
+index 27234b4..2abe631 100644
+--- a/std/rt/futex_tests.blood
++++ b/std/rt/futex_tests.blood
+@@ -506,11 +506,20 @@ test "rt_futex: live Darwin os_sync_wait_on_address_with_timeout outcomes and wa
+ 
+     let word = std.sync.Atomic.new<u32>(7)
+     let addr = std.rt.atomic_addr(word)
++    let fp = rt_dlsym_optional(DARWIN_RTLD_DEFAULT, "os_sync_wait_on_address_with_timeout")
++    if fp == 0u64 {
++        // Sonoma 14.0–14.3 has no public native wait API. Exercise the real
++        // unsupported path and keep the bounded sleep fallback live.
++        assert native_wait_once(addr, 7u32, 1_000_000u64) == .Unsupported
++        park_u32_timeout_raw(addr, 7u32, 1_000_000u64)
++        let _ = std.sync.Atomic.into_inner<u32>(move word)
++        return
++    }
+ 
+     // Mismatched expected value returns >= 0 immediately -> Woken.
+     let rc_miss = provide { WaitSys } {
+         WaitSys.os_sync_wait_timeout(
+-            addr, 8, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 1_000_000,
++            fp, addr, 8, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 1_000_000,
+         )
+     }
+     let err_miss = if rc_miss == -1 { rt_posix_errno(0) } else { 0 }
+@@ -523,7 +532,7 @@ test "rt_futex: live Darwin os_sync_wait_on_address_with_timeout outcomes and wa
+     for _ in 0u64..16u64 {
+         rc_to = provide { WaitSys } {
+             WaitSys.os_sync_wait_timeout(
+-                addr, 7, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 1_000_000,
++                fp, addr, 7, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 1_000_000,
+             )
+         }
+         err_to = if rc_to == -1 { rt_posix_errno(0) } else { 0 }
+@@ -536,7 +545,7 @@ test "rt_futex: live Darwin os_sync_wait_on_address_with_timeout outcomes and wa
+     // Zero timeout_ns is rejected with EINVAL (22) -> Unsupported.
+     let rc_zero = provide { WaitSys } {
+         WaitSys.os_sync_wait_timeout(
+-            addr, 7, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 0,
++            fp, addr, 7, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 0,
+         )
+     }
+     let err_zero = if rc_zero == -1 { rt_posix_errno(0) } else { 0 }

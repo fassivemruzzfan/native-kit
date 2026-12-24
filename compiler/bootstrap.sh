@@ -171,6 +171,21 @@ case "$1" in
         "$blood" --version
         (cd "$boot" && "$blood" --db "$work/std-db" build --std-store "$work/install/std-store")
         test -s "$work/install/std-store/sysroot.k2"
+        # Target-specific compiler and runtime regressions on this native Intel process.
+        # Use individual filters so a stale or absent case cannot pass as an empty selection.
+        for spec in \
+            "compiler/comptime/wx_tests.blood|Darwin native comptime selects" \
+            "compiler/comptime/wire_tests.blood|tagged cell frees its owned fields once and retry fails closed NullPointer" \
+            "compiler/comptime/worker_tests.blood|worker one-shot mode" \
+            "compiler/llvm/llvm_preamble_tests.blood|Intel Darwin terminal select" \
+            "std/rt/futex_tests.blood|rt_futex: live Darwin os_sync_wait_on_address_with_timeout outcomes and wake" \
+            "std/sync/atomic_tests.blood|park_u32, wake_one_u32, and wake_all_u32 stress across threads"; do
+            file=${spec%%|*}
+            filter=${spec#*|}
+            (cd "$boot" && "$blood" --db "$work/port-regression-db" --json test "$file" -k "$filter") > "$work/port-regression.json"
+            cat "$work/port-regression.json"
+            jq -e '.ok == true and .executed == 1 and .failed == 0 and .refused == 0 and .skipped == 0' "$work/port-regression.json" >/dev/null
+        done
         # Companion developer tool: same minimal workspace as upstream release.
         mkdir -p "$work/bdev-ws/pkg" "$work/bdev-ws/apps"
         cp -R "$src/std" "$work/bdev-ws/std"

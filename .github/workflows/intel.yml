@@ -149,6 +149,8 @@ jobs:
             HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
           fi
           ffmpeg -version
+      - name: Run native compiler ABI, file metadata and synchronization probes
+        run: bash compiler/test-native-abi.sh
       - name: Run complete upstream native-kit build, test and package gates
         run: |
           set -euo pipefail
@@ -173,8 +175,9 @@ jobs:
           tar --format=pax --uid 0 --gid 0 --uname root --gname wheel --numeric-owner --no-xattrs \
             -C "$w/install" -czf "$dist/$archive" \
             blood blood-dev std-store share LICENSE README.md UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md UPSTREAM_REV
-          cp dist/BloodNativeKit-macos-x86_64.zip dist/BloodNativeKit-macos-x86_64.zip.sha256 "$dist/"
-          (cd "$dist" && shasum -a 256 "$archive" BloodNativeKit-macos-x86_64.zip > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+          cp dist/BloodNativeKit-macos-x86_64.zip dist/BloodNativeKit-macos-x86_64.zip.sha256 compiler/install-intel.py "$dist/"
+          (cd "$dist" && shasum -a 256 "$archive" BloodNativeKit-macos-x86_64.zip install-intel.py > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+          python3 -B compiler/test_install_intel.py
           bash compiler/verify-compiler-package.sh "$dist/$archive" "$w/source"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

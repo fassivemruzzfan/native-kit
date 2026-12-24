@@ -1,0 +1,180 @@
+diff --git a/compiler/llvm/llvm_rt_prelude.blood b/compiler/llvm/llvm_rt_prelude.blood
+index fab9a75..e0d7da5 100644
+--- a/compiler/llvm/llvm_rt_prelude.blood
++++ b/compiler/llvm/llvm_rt_prelude.blood
+@@ -661,7 +661,7 @@ pub fn push_among_handler_for(mut out: str, link: str, library: bool, pal: u64,
+     push_weak_default_stubs(mut out, mode, target, link)
+     let lj = push_trap_handler_head(mut out, link, link, "@__blood_trap_overflow_among(ptr %sites, i32 %n)", mode, target)
+     out.push("%s0 = load ptr, ptr %sites, align $pal\n")
+-    push_site_decode_ir(mut out, "a0", "%s0")
++    push_site_decode_ir(mut out, "a0", "%s0", target)
+     if mode is TrapBodyMode.Library {
+         let szt: str = if pal == 4 { "i32" } else { "i64" }
+         let jleft_ir: str = if pal == 4 { "%jleft = sub i32 ${EXPORT_ERR_BYTES}, %jpos" } else { "%jleft = sub i64 ${EXPORT_ERR_BYTES}, %jposx" }
+@@ -716,7 +716,7 @@ priv fn push_trap_body(mut out: str, link: str, mode: TrapBodyMode, target: Llvm
+     }
+     let loc_args = "${msg_ir}, i32 %fn_len_${t}, ptr %fn_name_${t}, ptr %loc_ptr_${t}${extra_args}"
+     let exp_args = "${msg_ir}, i32 %fn_len_${t}, ptr %fn_name_${t}, i32 %expr_id_${t}${extra_args}"
+-    push_site_decode_ir(mut out, t, "%site")
++    push_site_decode_ir(mut out, t, "%site", target)
+     if mode is TrapBodyMode.Library {
+         let szt: str = if target_ptr_width(target) is PtrWidth.B32 { "i32" } else { "i64" }
+         let body = "br i1 %is_loc_${t}, label %jloc, label %jexp\njloc:\n%ml = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %err, $szt ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_${fmt_mid}loc_fmt, ${loc_args})\nbr label %jfin\njexp:\n%me = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %err, $szt ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_${fmt_mid}fmt, ${exp_args})\nbr label %jfin\njfin:\n"
+@@ -774,10 +774,10 @@ pub fn push_bounds_trap_handler_for(mut out: str, link: str, library: bool, targ
+     push_trap_body(mut out, link, mode, target, TrapBodyKind.Bounds { code: trap_code_1based(BirTrapKind.BoundsCheck) })
+ }
+ 
+-pub fn push_fail_report(mut out: str, link: str, pal: u64) {
++pub fn push_fail_report(mut out: str, link: str, pal: u64, target: LlvmTarget) {
+     out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n%nl = call i32 (ptr, ...) @printf(ptr nonnull @.str_nl)\n${FAIL_TRACE_GEPS}%len = load i32, ptr %lenp, align 4\nbr label %head\nhead:\n%i = phi i32 [ 0, %entry ], [ %i1, %f_next ]\n%done = icmp uge i32 %i, %len\nbr i1 %done, label %tail, label %body\nbody:\n%ix = zext i32 %i to i64\n%ep = getelementptr inbounds {ptr,i1}, ptr %sites, i64 %ix\n%e = load {ptr,i1}, ptr %ep, align $pal\n%is_raise = extractvalue {ptr,i1} %e, 1\n%step = select i1 %is_raise, ptr @.fail_raise, ptr @.fail_propagate\n%site = extractvalue {ptr,i1} %e, 0\n")
+-    push_site_decode_ir(mut out, "fr", "%site")
++    push_site_decode_ir(mut out, "fr", "%site", target)
+     out.push("br i1 %is_loc_fr, label %f_loc, label %f_exp\nf_loc:\n%wl = call i32 (ptr, ...) @printf(ptr nonnull @.fail_site_loc_fmt, ptr %step, i32 %fn_len_fr, ptr %fn_name_fr, ptr %loc_ptr_fr)\nbr label %f_next\nf_exp:\n%we = call i32 (ptr, ...) @printf(ptr nonnull @.fail_site_fmt, ptr %step, i32 %fn_len_fr, ptr %fn_name_fr, i32 %expr_id_fr)\nbr label %f_next\nf_next:\n%i1 = add i32 %i, 1\nbr label %head\ntail:\n%dropped = load i64, ptr %dropp, align 8\n%any = icmp ne i64 %dropped, 0\nbr i1 %any, label %say_dropped, label %supp_head\nsay_dropped:\n%wd = call i32 (ptr, ...) @printf(ptr nonnull @.fail_dropped_fmt, i64 %dropped)\nbr label %supp_head\nsupp_head:\n%ns = load i32, ptr %nsp, align 4\nbr label %supp_loop\nsupp_loop:\n%j = phi i32 [ 0, %supp_head ], [ %j1, %sf_next ]\n%supp_done = icmp uge i32 %j, %ns\nbr i1 %supp_done, label %supp_tail, label %supp_body\nsupp_body:\n%sjx = zext i32 %j to i64\n%sjp = getelementptr inbounds {ptr,i1}, ptr %supp, i64 %sjx\n%se = load {ptr,i1}, ptr %sjp, align $pal\n%ssite = extractvalue {ptr,i1} %se, 0\n")
+-    push_site_decode_ir(mut out, "fs", "%ssite")
++    push_site_decode_ir(mut out, "fs", "%ssite", target)
+     out.push("br i1 %is_loc_fs, label %sf_loc, label %sf_exp\nsf_loc:\n%swl = call i32 (ptr, ...) @printf(ptr nonnull @.fail_suppressed_loc_fmt, i32 %fn_len_fs, ptr %fn_name_fs, ptr %loc_ptr_fs)\nbr label %sf_next\nsf_exp:\n%swe = call i32 (ptr, ...) @printf(ptr nonnull @.fail_suppressed_fmt, i32 %fn_len_fs, ptr %fn_name_fs, i32 %expr_id_fs)\nbr label %sf_next\nsf_next:\n%j1 = add i32 %j, 1\nbr label %supp_loop\nsupp_tail:\n%sd = load i64, ptr %sdp, align 8\n%sdany = icmp ne i64 %sd, 0\nbr i1 %sdany, label %say_supp_dropped, label %exit\nsay_supp_dropped:\n%wsd = call i32 (ptr, ...) @printf(ptr nonnull @.fail_suppressed_dropped_fmt, i64 %sd)\nbr label %exit\nexit:\n%fl = call i32 @fflush(ptr null)\ncall void @_exit(i32 1)\nunreachable\n}\n\n")
+ }
+diff --git a/compiler/llvm/llvm_traps_tests.blood b/compiler/llvm/llvm_traps_tests.blood
+index c48c903..dd82656 100644
+--- a/compiler/llvm/llvm_traps_tests.blood
++++ b/compiler/llvm/llvm_traps_tests.blood
+@@ -261,14 +261,14 @@ test "trap prelude handlers emit exact prologue, catch/unwind, stderr, exit IR a
+     assert names[0] == "integer_overflow" && names[3] == "bounds_check"
+ 
+     let decode_t: str = ""
+-    push_site_decode_ir(mut decode_t, "t", "%site")
++    push_site_decode_ir(mut decode_t, "t", "%site", LlvmTarget.X86_64Linux)
+     let common_lib: str = ""
+     push_trap_handler_for(mut common_lib, "hidden ", "integer_overflow", 1u64, true, LlvmTarget.X86_64Linux)
+     let want_common_lib = "@__blood_in_trap = internal thread_local global i8 0, align 1\ndefine private void @__blood_trap_common_lib(ptr %site, ptr %msg, i32 %code, i1 %fatal, i64 %fpi) cold noreturn noinline #0 {\nentry:\n${IN_TRAP_ENTRY_IR}${decode_t}  br i1 %fatal, label %die, label %check_jmp\ncheck_jmp:\n  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n%jp = load ptr, ptr %jpa, align 8\n%caught = icmp ne ptr %jp, null\nbr i1 %caught, label %jump, label %die\njump:\n${IN_TRAP_ENTER_IR}%err = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n%tcpl = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\nstore i32 %code, ptr %tcpl, align 4\nbr i1 %is_loc_t, label %jloc, label %jexp\njloc:\n%ml = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_loc_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, ptr %loc_ptr_t)\nbr label %jfin\njexp:\n%me = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, i32 %expr_id_t)\nbr label %jfin\njfin:\n${FAIL_QUIET_ZERO_IR}call void @__blood_export_unwind(ptr %jp)\ncall void @_longjmp(ptr %jp, i32 1)\nunreachable\ndie:\n  store i8 1, ptr %itp, align 1\nbr i1 %is_loc_t, label %ploc, label %pexp\nploc:\n%wl = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_loc_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, ptr %loc_ptr_t)\nbr label %pfin\npexp:\n%we = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, i32 %expr_id_t)\nbr label %pfin\npfin:\n%is_utf8 = icmp eq ptr %msg, @.trap_str_${trap_code_1based(BirTrapKind.Utf8Boundary)}\nbr i1 %is_utf8, label %putf8, label %pdone\nputf8:\n%wu8 = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_utf8_hint)\nbr label %pdone\npdone:\n${RESTORE_ABNORMAL_IR}call void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @_exit(i32 101)\nunreachable\n}\n\ndefine hidden void @__blood_trap_integer_overflow(ptr %site) cold noreturn noinline #0 {\nentry:\n  call void @__blood_trap_integer_overflow_impl(ptr %site, i1 false)\n  unreachable\n}\n\ndefine private void @__blood_trap_integer_overflow_impl(ptr %site, i1 %fatal) cold noreturn noinline #0 {\nentry:\n  %fp = call ptr @llvm.frameaddress.p0(i32 0)\n  %fpi = ptrtoint ptr %fp to i64\n  call void @__blood_trap_common_lib(ptr %site, ptr nonnull @.trap_str_1, i32 1, i1 %fatal, i64 %fpi)\n  unreachable\n}\n\n"
+     assert common_lib == want_common_lib
+ 
+     let decode_b: str = ""
+-    push_site_decode_ir(mut decode_b, "b", "%site")
++    push_site_decode_ir(mut decode_b, "b", "%site", LlvmTarget.X86_64Linux)
+     let bounds_prog: str = ""
+     push_bounds_trap_handler_for(mut bounds_prog, "hidden ", false, LlvmTarget.X86_64Linux)
+     let want_bounds_prog = "define hidden void @__blood_trap_bounds(ptr %site, i64 %index, i64 %len) cold noreturn noinline #0 {\nentry:\n${decode_b}br i1 %is_loc_b, label %ploc, label %pexp\nploc:\n%wl = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_bounds_loc_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, ptr %loc_ptr_b, i64 %index, i64 %len)\nbr label %pfin\npexp:\n%we = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_bounds_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, i32 %expr_id_b, i64 %index, i64 %len)\nbr label %pfin\npfin:\n${RESTORE_ABNORMAL_IR}%fp = call ptr @llvm.frameaddress.p0(i32 0)\n%fpi = ptrtoint ptr %fp to i64\ncall void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @_exit(i32 101)\nunreachable\n}\n\n"
+@@ -393,3 +393,23 @@ test "utf8_boundary trap prints the boundary hint on stderr while other traps om
+         assert !ovf_res.stderr.contains(TRAP_UTF8_HINT.text)
+     }
+ }
++
++test "Intel Darwin trap records retain the external owner without a cross-object subtractor" {
++    let t = trap_table()
++    let owner = "@external_owner"
++    let target = LlvmTarget.X86_64MacOs
++    let named = intern_site(mut t, owner, Option.Some(3u32), target)
++    let located = intern_located_site(mut t, owner, "main.blood:11", target)
++    let anon = intern_anon_site(mut t, target)
++    let body = ""
++    push_sorted_defs(mut body, t.sites)
++    assert body.contains("$named = private unnamed_addr constant { i32, i32, ptr } { i32 0, i32 3, ptr $owner }")
++    assert body.contains("$located = private unnamed_addr constant { i32, i32, i32, i32, ptr, [14 x i8] } { i32 0, i32 -2, i32 24, i32 0, ptr $owner")
++    assert body.contains("main.blood:11") && !body.contains("ptrtoint (ptr $owner")
++    assert body.contains("$anon = private unnamed_addr constant { i32, i32, [2 x i8] } { i32 8")
++    let decoder = ""
++    push_site_decode_ir(mut decoder, "probe", "%site", target)
++    assert decoder.contains("%abs_probe = icmp eq i32 %fn_off_probe, 0")
++    assert decoder.contains("%abs_off_probe = select i1 %abs_loc_probe, i64 16, i64 8")
++    assert decoder.contains("%fn_name_probe = phi ptr")
++}
+diff --git a/compiler/llvm/llvm_unit_rt.blood b/compiler/llvm/llvm_unit_rt.blood
+index 828ef01..3e76fdd 100644
+--- a/compiler/llvm/llvm_unit_rt.blood
++++ b/compiler/llvm/llvm_unit_rt.blood
+@@ -432,7 +432,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
+     push_step_global(mut out, mode, target, link)
+     push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
+     push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: true, attach_arena: cdylib_firewall(mode, target) }, target)
+-    push_fail_report(mut out, link, pal)
++    push_fail_report(mut out, link, pal, target)
+     let names = trap_names()
+     for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
+     push_among_handler_for(mut out, link, exports, pal, target)
+diff --git a/compiler/llvm/runtime/trap_sites.blood b/compiler/llvm/runtime/trap_sites.blood
+index 94de9e8..76fca69 100644
+--- a/compiler/llvm/runtime/trap_sites.blood
++++ b/compiler/llvm/runtime/trap_sites.blood
+@@ -216,7 +216,13 @@ pub fn intern_site(mut t: TrapSiteTable, owner: str, expr: Option<u32>, target:
+     let sym = site_symbol(owner, expr_word)
+     if trap_has_site_key(mut t, sym) { return sym }
+     let (link, local) = site_row_linkage(target)
+-    trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $expr_word }, align 4\n", local))
++    if target is .X86_64MacOs {
++        // Mach-O x86_64 cannot encode an external symbol minus a local symbol in another
++        // object. Zero marks a native pointer to the same blame string (at byte 8).
++        trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, ptr } { i32 0, i32 $expr_word, ptr $owner }, align 8\n", local))
++    } else {
++        trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $expr_word }, align 4\n", local))
++    }
+     sym
+ }
+ 
+@@ -236,13 +242,20 @@ pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, targ
+     }
+     let loc_hex = derive_hex64(SITE_LOC_DOMAIN, loc_text)
+     let loc_sym = loc_symbol(loc_hex)
+-    if !trap_has_site_key(mut t, loc_sym) {
++    if !(target is .X86_64MacOs) && !trap_has_site_key(mut t, loc_sym) {
+         trap_push_site(mut t, cstr_row(loc_sym, loc_text))
+     }
+     let sym = located_site_symbol(owner, loc_hex)
+     if !trap_has_site_key(mut t, sym) {
+         let (link, local) = site_row_linkage(target)
+-        trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $SITE_LOCATED_EXPR, i32 trunc (i64 sub (i64 ptrtoint (ptr $loc_sym to i64), i64 ptrtoint (ptr $sym to i64)) to i32) }, align 4\n", local))
++        if target is .X86_64MacOs {
++            // All location consumers keep reading the signed byte-8 offset. Put the actual
++            // location in the record, after the aligned external owner pointer at byte 16.
++            let n = loc_text.len() + 1u64
++            trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, i32, i32, ptr, [$n x i8] } { i32 0, i32 $SITE_LOCATED_EXPR, i32 24, i32 0, ptr $owner, [$n x i8] c\"${llvm_bytes(loc_text)}\\00\" }, align 8\n", local))
++        } else {
++            trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $SITE_LOCATED_EXPR, i32 trunc (i64 sub (i64 ptrtoint (ptr $loc_sym to i64), i64 ptrtoint (ptr $sym to i64)) to i32) }, align 4\n", local))
++        }
+     }
+     if t.idx.loc_owner != owner {
+         t.idx.loc_syms.clear()
+@@ -255,8 +268,15 @@ pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, targ
+ 
+ /// Inline site decoder: loads `%fn_name_<id>`, computes `#<12-lowercase-hex>`-trimmed `%fn_len_<id>`,
+ /// loads `%expr_id_<id>`, and resolves `%is_loc_<id>` / `%loc_ptr_<id>` when `expr_id == -2`.
+-priv fn push_site_decode_ir(mut out: str, id: str, site: str) {
+-    out.push("%fn_off_$id = load volatile i32, ptr $site, align 4\n%fn_name_$id = getelementptr i8, ptr $site, i32 %fn_off_$id\n%exp_$id = getelementptr inbounds { i32, i32 }, ptr $site, i64 0, i32 1\n%expr_id_$id = load volatile i32, ptr %exp_$id, align 4\nbr label %sd_in_$id\nsd_in_$id:\nbr label %slen_h_$id\nslen_h_$id:\n%slen_i_$id = phi i64 [ 0, %sd_in_$id ], [ %slen_n_$id, %slen_b_$id ]\n%slen_p_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %slen_i_$id\n%slen_c_$id = load i8, ptr %slen_p_$id, align 1\n%slen_z_$id = icmp eq i8 %slen_c_$id, 0\nbr i1 %slen_z_$id, label %slen_d_$id, label %slen_b_$id\nslen_b_$id:\n%slen_n_$id = add i64 %slen_i_$id, 1\nbr label %slen_h_$id\nslen_d_$id:\n%gt13_$id = icmp ugt i64 %slen_i_$id, 13\n%trim_$id = sub i64 %slen_i_$id, 13\nbr i1 %gt13_$id, label %chk_h_$id, label %fn_d_$id\nchk_h_$id:\n%hp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %trim_$id\n%hc_$id = load i8, ptr %hp_$id, align 1\n%ish_$id = icmp eq i8 %hc_$id, 35\nbr i1 %ish_$id, label %hx_l_$id, label %fn_d_$id\nhx_l_$id:\n%hxi_$id = phi i64 [ 1, %chk_h_$id ], [ %hxn_$id, %hx_ok_$id ]\n%hxd_$id = icmp ugt i64 %hxi_$id, 12\nbr i1 %hxd_$id, label %fn_d_$id, label %hx_b_$id\nhx_b_$id:\n%hxo_$id = add i64 %trim_$id, %hxi_$id\n%hxp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %hxo_$id\n%hxc_$id = load i8, ptr %hxp_$id, align 1\n%hxd0_$id = sub i8 %hxc_$id, 48\n%isd_$id = icmp ult i8 %hxd0_$id, 10\n%hxa0_$id = sub i8 %hxc_$id, 97\n%isaf_$id = icmp ult i8 %hxa0_$id, 6\n%ishx_$id = or i1 %isd_$id, %isaf_$id\nbr i1 %ishx_$id, label %hx_ok_$id, label %fn_d_$id\nhx_ok_$id:\n%hxn_$id = add i64 %hxi_$id, 1\nbr label %hx_l_$id\nfn_d_$id:\n%ktrim_$id = phi i1 [ false, %slen_d_$id ], [ false, %chk_h_$id ], [ true, %hx_l_$id ], [ false, %hx_b_$id ]\n%fnl64_$id = select i1 %ktrim_$id, i64 %trim_$id, i64 %slen_i_$id\n%fn_len_$id = trunc i64 %fnl64_$id to i32\n%is_loc_$id = icmp eq i32 %expr_id_$id, $SITE_LOCATED_EXPR\nbr i1 %is_loc_$id, label %loc_y_$id, label %loc_d_$id\nloc_y_$id:\n%locp_$id = getelementptr inbounds { i32, i32, i32 }, ptr $site, i64 0, i32 2\n%loco_$id = load volatile i32, ptr %locp_$id, align 4\n%locs_$id = getelementptr i8, ptr $site, i32 %loco_$id\nbr label %loc_d_$id\nloc_d_$id:\n%loc_ptr_$id = phi ptr [ %locs_$id, %loc_y_$id ], [ null, %fn_d_$id ]\n")
++priv fn push_site_decode_ir(mut out: str, id: str, site: str, target: LlvmTarget) {
++    if target is .X86_64MacOs {
++        // The stripped/anonymous and runtime-owned sites retain their self-relative
++        // layout; branch before loading an absolute pointer (short legacy records are valid).
++        out.push("%fn_off_$id = load volatile i32, ptr $site, align 4\n%exp_$id = getelementptr inbounds { i32, i32 }, ptr $site, i64 0, i32 1\n%expr_id_$id = load volatile i32, ptr %exp_$id, align 4\n%abs_$id = icmp eq i32 %fn_off_$id, 0\nbr i1 %abs_$id, label %fn_abs_$id, label %fn_rel_$id\nfn_abs_$id:\n%abs_loc_$id = icmp eq i32 %expr_id_$id, $SITE_LOCATED_EXPR\n%abs_off_$id = select i1 %abs_loc_$id, i64 16, i64 8\n%owner_slot_$id = getelementptr i8, ptr $site, i64 %abs_off_$id\n%owner_abs_$id = load ptr, ptr %owner_slot_$id, align 8\nbr label %fn_join_$id\nfn_rel_$id:\n%owner_rel_$id = getelementptr i8, ptr $site, i32 %fn_off_$id\nbr label %fn_join_$id\nfn_join_$id:\n%fn_name_$id = phi ptr [ %owner_abs_$id, %fn_abs_$id ], [ %owner_rel_$id, %fn_rel_$id ]\n")
++    } else {
++        out.push("%fn_off_$id = load volatile i32, ptr $site, align 4\n%fn_name_$id = getelementptr i8, ptr $site, i32 %fn_off_$id\n%exp_$id = getelementptr inbounds { i32, i32 }, ptr $site, i64 0, i32 1\n%expr_id_$id = load volatile i32, ptr %exp_$id, align 4\n")
++    }
++    out.push("br label %sd_in_$id\nsd_in_$id:\nbr label %slen_h_$id\nslen_h_$id:\n%slen_i_$id = phi i64 [ 0, %sd_in_$id ], [ %slen_n_$id, %slen_b_$id ]\n%slen_p_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %slen_i_$id\n%slen_c_$id = load i8, ptr %slen_p_$id, align 1\n%slen_z_$id = icmp eq i8 %slen_c_$id, 0\nbr i1 %slen_z_$id, label %slen_d_$id, label %slen_b_$id\nslen_b_$id:\n%slen_n_$id = add i64 %slen_i_$id, 1\nbr label %slen_h_$id\nslen_d_$id:\n%gt13_$id = icmp ugt i64 %slen_i_$id, 13\n%trim_$id = sub i64 %slen_i_$id, 13\nbr i1 %gt13_$id, label %chk_h_$id, label %fn_d_$id\nchk_h_$id:\n%hp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %trim_$id\n%hc_$id = load i8, ptr %hp_$id, align 1\n%ish_$id = icmp eq i8 %hc_$id, 35\nbr i1 %ish_$id, label %hx_l_$id, label %fn_d_$id\nhx_l_$id:\n%hxi_$id = phi i64 [ 1, %chk_h_$id ], [ %hxn_$id, %hx_ok_$id ]\n%hxd_$id = icmp ugt i64 %hxi_$id, 12\nbr i1 %hxd_$id, label %fn_d_$id, label %hx_b_$id\nhx_b_$id:\n%hxo_$id = add i64 %trim_$id, %hxi_$id\n%hxp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %hxo_$id\n%hxc_$id = load i8, ptr %hxp_$id, align 1\n%hxd0_$id = sub i8 %hxc_$id, 48\n%isd_$id = icmp ult i8 %hxd0_$id, 10\n%hxa0_$id = sub i8 %hxc_$id, 97\n%isaf_$id = icmp ult i8 %hxa0_$id, 6\n%ishx_$id = or i1 %isd_$id, %isaf_$id\nbr i1 %ishx_$id, label %hx_ok_$id, label %fn_d_$id\nhx_ok_$id:\n%hxn_$id = add i64 %hxi_$id, 1\nbr label %hx_l_$id\nfn_d_$id:\n%ktrim_$id = phi i1 [ false, %slen_d_$id ], [ false, %chk_h_$id ], [ true, %hx_l_$id ], [ false, %hx_b_$id ]\n%fnl64_$id = select i1 %ktrim_$id, i64 %trim_$id, i64 %slen_i_$id\n%fn_len_$id = trunc i64 %fnl64_$id to i32\n%is_loc_$id = icmp eq i32 %expr_id_$id, $SITE_LOCATED_EXPR\nbr i1 %is_loc_$id, label %loc_y_$id, label %loc_d_$id\nloc_y_$id:\n%locp_$id = getelementptr inbounds { i32, i32, i32 }, ptr $site, i64 0, i32 2\n%loco_$id = load volatile i32, ptr %locp_$id, align 4\n%locs_$id = getelementptr i8, ptr $site, i32 %loco_$id\nbr label %loc_d_$id\nloc_d_$id:\n%loc_ptr_$id = phi ptr [ %locs_$id, %loc_y_$id ], [ null, %fn_d_$id ]\n")
+ }
+ 
+ pub fn merge_traps(mut t: TrapSiteTable, move from: TrapSiteTable) {
+diff --git a/std/rt/buf.blood b/std/rt/buf.blood
+index 4ce5e7b..d0d19f8 100644
+--- a/std/rt/buf.blood
++++ b/std/rt/buf.blood
+@@ -5344,13 +5344,19 @@ priv fn prof_trim_fn_hash(ptr: u64, len: u64) -> u64 {
+ priv fn prof_site_decode(site: u64) -> (u64, u64, u64, u64, i32) {
+     if site == 0u64 || (site & 1u64) != 0u64 { return (0u64, 0u64, 0u64, 0u64, 0i32) }
+     let fn_off: i32 = diag_u32(site, 0u64).to_i32();
+-    let fn_ptr: u64 = site + fn_off.to_i64().to_u64();
++    let expr_id: i32 = diag_u32(site, 4u64).to_i32();
++    // Intel Darwin named sites use an absolute owner pointer. Their unchanged byte-8
++    // location offset keeps all readers of "file:line" compatible with relative sites.
++    let fn_ptr: u64 = if std.os.macos() && fn_off == 0i32 {
++        rt_load_u64(site, if expr_id == SITE_LOCATED { 16u64 } else { 8u64 })
++    } else {
++        site + fn_off.to_i64().to_u64()
++    };
+     let fn_scan: u64 = PROF_FIELD_MAX + 13u64;
+     let raw_fn_len: u64 = prof_cstr_len_bounded(fn_ptr, fn_scan);
+     let fn_at_nul: bool = raw_fn_len < fn_scan || (fn_ptr != 0u64 && rt_load_u8(fn_ptr, raw_fn_len) == 0u8);
+     let fn_trimmed: u64 = if fn_at_nul { prof_trim_fn_hash(fn_ptr, raw_fn_len) } else { raw_fn_len };
+     let fn_len: u64 = prof_utf8_fit_len(fn_ptr, fn_trimmed, PROF_FIELD_MAX);
+-    let expr_id: i32 = diag_u32(site, 4u64).to_i32();
+     if expr_id == SITE_LOCATED {
+         let loc_off: i32 = diag_u32(site, 8u64).to_i32();
+         let loc_ptr: u64 = site + loc_off.to_i64().to_u64();

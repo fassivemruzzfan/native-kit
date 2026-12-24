@@ -20,6 +20,31 @@ and `SHA256SUMS.txt` together at the top level. Verify the checksums before extr
 These are fork build artifacts, not an officially published upstream Intel release; the
 unmodified upstream install/update URL does not supply them.
 
+### Install the downloaded compiler on an Intel Mac
+
+Requires native x86_64 macOS 14+, Xcode Command Line Tools and Python 3.8+. Download the
+completed workflow's artifact from the fork you trust; extract the outer GitHub artifact ZIP
+and run the following in that folder (replace `X.Y.Z` with the filename's version):
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+mkdir -p "$HOME/.local/opt"
+python3 install-intel.py blood-X.Y.Z-macos-x86_64.tar.gz "$HOME/.local/opt/blood-intel-X.Y.Z"
+export PATH="$HOME/.local/opt/blood-intel-X.Y.Z:$PATH"
+blood --version
+```
+
+The local installer never downloads anything, requires no sudo, keeps `std-store` beside the
+binaries, refuses an existing destination and changes no shell configuration. It validates the
+checksum, checks Mach-O architecture and signatures, runs the compiler against its bundled
+standard library, and only then atomically publishes the new directory. Use `--sha256 HEX` to
+pin a digest obtained independently instead of the adjacent manifest. A checksum in the same
+download catches corruption; it does **not** authenticate a publisher. To upgrade, install a
+verified archive into a *new* versioned directory and update your PATH. No network updater or
+upstream Intel release is assumed.
+
+### Build from source
+
 For a local Apple Silicon system running macOS 15+ with Xcode/CLT, Git and jq:
 
 ```sh

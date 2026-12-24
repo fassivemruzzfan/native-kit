@@ -1,0 +1,98 @@
+namespace intelabi;
+
+@repr(C) @derive(Copy)
+pub struct Meta {
+    pub dev: u64, pub ino: u64, pub size: u64, pub mode: u64, pub links: u64,
+    pub modified: i64, pub changed: i64,
+}
+
+priv fn meta(st: std.sys.Stat) -> Meta {
+    Meta { dev: st.dev, ino: st.inode, size: st.len, mode: st.mode.to_u64(),
+        links: st.nlink, modified: st.modified.ns, changed: st.changed.ns }
+}
+
+priv fn read_meta(which: u32) -> Meta needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    if which == 0u32 {
+        // Fs.stat intentionally does not follow the last symlink. Exercise the
+        // actual POSIX stat ABI explicitly, independently from the lstat case.
+        let raw = std.sys.zero_stat()
+        provide { std.os.FdAtSys } { let _ = std.os.FdAtSys.stat("data/alias", mut raw)? }
+        return meta(std.sys.stat_meta(raw))
+    }
+    if which == 1u32 { return meta(std.sys.Fs.lstat("data/alias")?) }
+    if which == 2u32 {
+        let fd = std.sys.Fs.open("data/sample", .Read)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        return meta(std.sys.Fs.stat_fd(fd)?)
+    }
+    let dir = std.os.DirFd.open_dir("data")?
+    defer std.os.DirFd.close_quiet(move dir)
+    meta(std.sys.stat_meta(dir.fstatat("alias", std.os.AT_SYMLINK_NOFOLLOW)?))
+}
+
+@export("probe_stat")
+pub fn read_stat(which: u32) -> Meta {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        try { read_meta(which)? } catch {
+            std.sys.IoError { .. } => Meta { dev: 0, ino: 0, size: 0, mode: 0, links: 0, modified: 0, changed: 0 },
+            std.os.Errno { .. } => Meta { dev: 0, ino: 0, size: 0, mode: 0, links: 0, modified: 0, changed: 0 },
+        }
+    }
+}
+
+@export("probe_directory")
+pub fn write_and_list() -> bool {
+    provide { std.sys.SystemFs } {
+        try {
+            std.sys.write_text("data/blood-wrote", "from Blood")?
+            let entries = std.sys.Fs.list("data")?
+            let names: u32 = 0u32
+            for ent in entries {
+                if ent.name == "sample" { names |= 1u32 }
+                if ent.name == "alias" { names |= 2u32 }
+                if ent.name == "second-link" { names |= 4u32 }
+                if ent.name == "blood-wrote" { names |= 8u32 }
+            }
+            names == 15u32 && entries.len() == 4u64
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+@export("probe_timeout")
+pub fn timeout() -> bool {
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    let got = flag.wait_timeout(20_000_000u64)
+    flag.notify_all()
+    !got && flag.wait_timeout(0u64)
+}
+
+// A native task wakes a separate waiter, then publishes data through a public
+// Atomic with release/acquire ordering. No compiler-private runtime APIs.
+@export("probe_concurrent")
+pub fn concurrent() -> bool {
+    let ready = std.sync.WaitFlag.new()
+    let go = std.sync.WaitFlag.new()
+    let payload = std.sync.Atomic.new<u32>(0u32)
+    let ok = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t = fork {
+                ready.notify_all()
+                if go.wait_timeout(5_000_000_000u64) {
+                    payload.store(73u32, .Release)
+                }
+            }
+            let alive = ready.wait_timeout(5_000_000_000u64)
+            let delay = std.sync.WaitFlag.new()
+            let slept = !delay.wait_timeout(20_000_000u64)
+            std.sync.WaitFlag.close(move delay)
+            go.notify_all()
+            let _ = std.tasks.Task.join(move t)
+            alive && slept && payload.load(.Acquire) == 73u32
+        }
+    }
+    let _ = std.sync.Atomic.into_inner<u32>(move payload)
+    std.sync.WaitFlag.close(move ready)
+    std.sync.WaitFlag.close(move go)
+    ok
+}
