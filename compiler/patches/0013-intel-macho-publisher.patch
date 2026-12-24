@@ -1,0 +1,950 @@
+diff --git a/compiler/dev_arm64/emit.blood b/compiler/dev_arm64/emit.blood
+index e656102..932ba47 100644
+--- a/compiler/dev_arm64/emit.blood
++++ b/compiler/dev_arm64/emit.blood
+@@ -44,13 +44,16 @@ priv fn slot_start(at: u64, size: u64) -> u64 {
+     if at < next && size <= HASH_PAGE && size > next - at { next } else { at }
+ }
+ 
+-priv fn dispatch_offset(m: Mach, sym: Symbol) -> u64 {
+-    m.data + 16 + (sym.entry - (m.main + ENTRIES_AT))
++priv fn dispatch_offset(m: Mach, sym: Symbol, isa: MachIsa = .Arm64) -> u64 {
++    m.data + 16 + 8 * ((sym.entry - (m.main + ENTRIES_AT)) / entry_stride(isa))
+ }
+ 
+-priv fn dispatch_value(m: Mach, sym: Symbol) -> u64 { sym.body.wrapping_sub(m.data + 16) }
++priv fn dispatch_value(m: Mach, sym: Symbol, isa: MachIsa = .Arm64) -> u64 {
++    if isa is .Intel { intel_cell_value(sym.body, dispatch_offset(m, sym, isa)) } else { sym.body.wrapping_sub(m.data + 16) }
++}
+ 
+-priv fn definition(obj: compiler.ObjImage) -> str fails { blood.dev.BackendFault } {
++priv fn definition(obj: compiler.ObjImage, isa: MachIsa = .Arm64) -> str fails { blood.dev.BackendFault } {
++    if isa is .Intel { return intel_definition(obj)? }
+     if obj.target != .Aarch64 || obj.rodata.len() != 0 || obj.text.len() == 0 || obj.text.len() % 4 != 0 || obj.symbols.len() == 0 {
+         fail invalid("expected a single ARM64 text object")
+     }
+@@ -70,7 +73,7 @@ priv fn external_name(symbol: str) -> str fails { blood.dev.BackendFault } {
+     name
+ }
+ 
+-priv fn object_imports(objects: Vec<compiler.ObjImage>, functions: Map<str, Symbol>, provider: Provisioned) -> Imports fails { blood.dev.BackendFault } {
++priv fn object_imports(objects: Vec<compiler.ObjImage>, functions: Map<str, Symbol>, provider: Provisioned, isa: MachIsa = .Arm64) -> Imports fails { blood.dev.BackendFault } {
+     let names: Vec<Import> = Vec.with_capacity(provider.exports.len() + 4)
+     let rt_exports = Set.with_capacity<str>(provider.exports.len())
+     for name in provider.exports {
+@@ -80,8 +83,9 @@ priv fn object_imports(objects: Vec<compiler.ObjImage>, functions: Map<str, Symb
+     for name in ["memcpy", "memmove", "memset", "memcmp"] { names.push(Import { provider: .System, name: name.clone() }) }
+     let seen = Set.new<str>()
+     for obj in objects {
++        let locals = if isa is .Intel { intel_locals(obj) } else { Map.new<str,compiler.ObjSymDef>() }
+         for site in obj.relocs {
+-            if functions.contains(site.symbol) || seen.contains(site.symbol) { continue }
++            if locals.contains(site.symbol) || functions.contains(site.symbol) || seen.contains(site.symbol) { continue }
+             let name = external_name(site.symbol)?
+             if !name.starts_with("blood_dev_") && !rt_exports.contains(name) {
+                 names.push(Import { provider: .System, name })
+@@ -89,7 +93,7 @@ priv fn object_imports(objects: Vec<compiler.ObjImage>, functions: Map<str, Symb
+             let _ = seen.insert_str_view(site.symbol)
+         }
+     }
+-    import_plan(names, provider.dir)?
++    import_plan(names, provider.dir, isa)?
+ }
+ 
+ /// Resolve every branch against an immutable entry or an import stub, never
+@@ -120,37 +124,41 @@ priv fn relocate(obj: compiler.ObjImage, functions: Map<str, Symbol>, imports: I
+     bytes
+ }
+ 
+-priv fn materialize(objects: Vec<compiler.ObjImage>, provider: Provisioned, path: str) -> (Image, std.bytes.Bytes) fails { blood.dev.BackendFault } {
++priv fn materialize(objects: Vec<compiler.ObjImage>, provider: Provisioned, path: str, isa: MachIsa = .Arm64) -> (Image, std.bytes.Bytes) fails { blood.dev.BackendFault } {
+     let slots = objects.len()
++    let stride = entry_stride(isa)
+     if slots == 0 || slots >= 0x20_0000 { fail too_large("entry count") }
+     let functions = Map.with_capacity<str, Symbol>(slots)
+     let stats = blank_stats()
+     for i in 0..slots {
+-        let name = definition(objects[i])?
++        let name = definition(objects[i], isa)?
+         if functions.contains(name) { fail invalid("duplicate definition $name") }
+-        functions.insert(name, Symbol { entry: i * 8 })
++        functions.insert(name, Symbol { entry: i * stride })
+     }
+-    let imports = object_imports(objects, functions, provider)?
+-    let main = round_up(rodata_start(imports), HASH_PAGE)
++    let imports = object_imports(objects, functions, provider, isa)?
++    let main = round_up(rodata_start(imports, isa), HASH_PAGE)
+     let first = main + ENTRIES_AT
+-    let entries = first + 8 * slots
+-    let entries_end = round_up(entries + 8 * larger(64, slots / 8), 64)
++    let entries = first + stride * slots
++    let entries_end = round_up(entries + stride * larger(64, slots / 8), 64)
+     let space = Space { entries, entries_end, tail: entries_end }
+     let b = std.bytes.Bytes.with_capacity(entries_end + slots * 512)
+     b.resize(entries_end, 0)
+     // Veneers depend only on their address. Allocate code for the whole
+     // reserve once; adding an entry later changes only its dispatch cell.
+-    let entry = first
+-    while entry < entries_end {
+-        b.put_u64_le(entry, entry_words(main, entry)?)
+-        entry += 8
++    if isa is .Arm64 {
++        let entry = first
++        while entry < entries_end {
++            b.put_u64_le(entry, entry_words(main, entry)?)
++            entry += 8
++        }
+     }
+     let max_slot: u64 = 0
+-    let names = 128 * ((entries_end - entries) / 8)
++    let names = 128 * ((entries_end - entries) / stride)
+     for i in 0..slots {
+         let obj = objects[i]
+         let name = obj.symbols[0].name
+-        let sym = Symbol { entry: first + i * 8, capacity: slot_size(obj.text.len()) }
++        let size = if isa is .Intel { intel_size(obj)? } else { obj.text.len() }
++        let sym = Symbol { entry: first + i * stride, capacity: slot_size(size) }
+         sym.body = slot_start(b.len(), sym.capacity)
+         if sym.body + sym.capacity > 0xffff_ffff { fail too_large("text") }
+         max_slot = larger(max_slot, sym.capacity)
+@@ -159,25 +167,40 @@ priv fn materialize(objects: Vec<compiler.ObjImage>, provider: Provisioned, path
+         b.resize(sym.body + sym.capacity, 0)
+     }
+     let func_vals = functions.values_view()
+-    for i in 0..slots {
+-        let obj = objects[i]
+-        let sym = func_vals[i]
+-        let text_len = obj.text.len()
+-        b.copy_from_slice(sym.body, obj.text.view_of(), 0, text_len)
+-        relocate_patch(obj, functions, imports, sym.body, mut b, sym.body)?
+-        stats.functions_compiled += 1
+-        stats.bytes_compiled += text_len
+-    }
+     // Keep the first overflow independent of the final cold body's page.
+     space.tail = round_up(b.len(), HASH_PAGE)
+     // A run of checked operations grows far faster than its source. A
+     // 16 KiB tail ran out even on the first multi-page edit of a tiny app.
+     let reserve = larger(larger(128 * 1024, max_slot * 5), (b.len() - entries_end) / 8)
+-    let mach = mach_layout(imports, main, space.tail + reserve, 16 + entries_end - first, names)?
++    let mach = mach_layout(imports, main, space.tail + reserve, 16 + 8 * ((entries_end - first) / stride), names, isa)?
+     b.resize(mach.size, 0)
+-    let header = mach_header(mach, imports)?
++    for i in 0..slots {
++        let obj = objects[i]
++        let sym = func_vals[i]
++        let text_len = obj.text.len()
++        if isa is .Intel {
++            let bytes = intel_relocate(obj, functions, imports, mach, sym.body)?
++            b.copy_from_slice(sym.body, bytes.view_of(), 0, bytes.len())
++        } else {
++            b.copy_from_slice(sym.body, obj.text.view_of(), 0, text_len)
++            relocate_patch(obj, functions, imports, sym.body, mut b, sym.body)?
++        }
++        stats.functions_compiled += 1
++        stats.bytes_compiled += text_len + obj.rodata.len()
++    }
++    if isa is .Intel {
++        let entry = first
++        while entry < entries_end {
++            let cell = dispatch_offset(mach, Symbol { entry }, isa)
++            intel_put_entry(mut b, entry, cell, main + DISPATCH_AT)?
++            // A slot not assigned yet goes to the adjacent UD2, never a data page.
++            b.put_u64_le(cell, intel_cell_value(main + DISPATCH_AT + 6, cell))
++            entry += stride
++        }
++    }
++    let header = mach_header(mach, imports, isa)?
+     b.copy_from_slice(0, header.view_of(), 0, header.len())
+-    chained_imports(mut b, mach, imports)
++    chained_imports(mut b, mach, imports, isa)?
+     symbols(mut b, mach, imports)
+     space.names = mach.names
+     for i in 0..slots {
+@@ -185,11 +208,14 @@ priv fn materialize(objects: Vec<compiler.ObjImage>, provider: Provisioned, path
+         let sym = func_vals[i]
+         let at = space.names
+         let (rows, text) = function_rows(mach, name, sym, mut space)?
+-        b.copy_from_slice(symbol_at(mach, sym), rows.view_of(), 0, rows.len())
++        b.copy_from_slice(symbol_at(mach, sym, isa), rows.view_of(), 0, rows.len())
+         b.copy_from_slice(at, text.view_of(), 0, text.len())
+-        b.put_u64_le(dispatch_offset(mach, sym), dispatch_value(mach, sym))
++        b.put_u64_le(dispatch_offset(mach, sym, isa), dispatch_value(mach, sym, isa))
+     }
+-    emit_runtime(mut b, mach, imports)?
++    if isa is .Intel {
++        intel_put_main(mut b, main, 0, first, import_stub(imports, .Runtime, "blood_dev_run", isa)?)?
++        intel_put_dispatcher(mut b, main + DISPATCH_AT)?
++    } else { emit_runtime(mut b, mach, imports)? }
+     (Image { functions, imports, mach, space, path: path.clone(), stats }, b)
+ }
+ 
+@@ -199,9 +225,9 @@ priv fn materialize(objects: Vec<compiler.ObjImage>, provider: Provisioned, path
+ /// table, symbols and names all start at or above the GOT.
+ priv fn untouched_reserve(image: Image) -> ZeroSpan { ZeroSpan { lo: image.space.tail, hi: image.mach.got } }
+ 
+-priv fn emit_image(objects: Vec<compiler.ObjImage>, provider: Provisioned, path: str) -> Image needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { blood.dev.BackendFault } {
++priv fn emit_image(objects: Vec<compiler.ObjImage>, provider: Provisioned, path: str, isa: MachIsa = .Arm64) -> Image needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { blood.dev.BackendFault } {
+     let start = now()
+-    let (image, bytes) = materialize(objects, provider, path)?
++    let (image, bytes) = materialize(objects, provider, path, isa)?
+     let signing = now()
+     image.stats.compile_ns = signing - start
+     image.stats.pages_rehashed = sign_image(mut bytes, image.mach.limit, image.mach.got, untouched_reserve(image))
+@@ -222,3 +248,32 @@ priv fn emit_image(objects: Vec<compiler.ObjImage>, provider: Provisioned, path:
+ pub fn publish_objects(objects: Vec<compiler.ObjImage>, provider: Provisioned, path: str) -> Image needs { std.os.Libc } fails { blood.dev.BackendFault } {
+     provide { std.sys.Host } { emit_image(objects, provider, path)? }
+ }
++
++/// Platform-specific shell: never feed this packed image to an ARM JIT or
++/// Linux ELF worker merely because parts of its file layout are shared.
++@derive(bind.Pack)
++pub struct IntelMachImage {
++    priv format: str = "blood.dev.macos-x86_64.macho.v1"
++    priv inner: Image
++}
++
++priv fn intel_image_format(img: IntelMachImage) fails { blood.dev.BackendFault } {
++    if img.format != "blood.dev.macos-x86_64.macho.v1" { fail invalid("Intel Mach-O image format mismatch") }
++}
++
++pub fn IntelMachImage.path(img: IntelMachImage) -> str { img.inner.path.clone() }
++pub fn IntelMachImage.inode(img: IntelMachImage) -> u64 { img.inner.inode }
++pub fn IntelMachImage.size(img: IntelMachImage) -> u64 { img.inner.mach.size }
++
++/// Pin the exact inode before releasing a selected-test stream. This does
++/// not invoke the ARM worker or treat an unsigned/unverified path as a JIT.
++pub fn snapshot_intel(img: IntelMachImage, path: str) -> IntelMachImage needs { std.os.Libc } fails { blood.dev.BackendFault } {
++    intel_image_format(img)?
++    IntelMachImage { inner: snapshot(img.inner, path)? }
++}
++
++/// The caller supplies an already-built x86_64-Darwin Program provider.
++/// Not a CLI route: provider identity and native host gates are separate.
++pub fn publish_intel_objects(objects: Vec<compiler.ObjImage>, provider: Provisioned, path: str) -> IntelMachImage needs { std.os.Libc } fails { blood.dev.BackendFault } {
++    provide { std.sys.Host } { IntelMachImage { inner: emit_image(objects, provider, path, .Intel)? } }
++}
+diff --git a/compiler/dev_arm64/imports.blood b/compiler/dev_arm64/imports.blood
+index c8ddefe..ba25cad 100644
+--- a/compiler/dev_arm64/imports.blood
++++ b/compiler/dev_arm64/imports.blood
+@@ -57,7 +57,7 @@ priv fn normalize_worker_rpath(raw: str) -> Option<str> {
+     if is_clean_abs_posix(clean) { .Some(clean) } else { .None }
+ }
+ 
+-priv fn import_plan(names: Vec<Import>, rpath: str) -> Imports fails { blood.dev.BackendFault } {
++priv fn import_plan(names: Vec<Import>, rpath: str, isa: MachIsa = .Arm64) -> Imports fails { blood.dev.BackendFault } {
+     let clean_rpath = if rpath.is_empty() {
+         ""
+     } else if rpath.ends_with("/") {
+@@ -67,7 +67,7 @@ priv fn import_plan(names: Vec<Import>, rpath: str) -> Imports fails { blood.dev
+             ?? fail invalid("expected absolute runtime cache directory")
+     }
+     let sorted = names.clone()
+-    sorted.push(Import { provider: .System, name: STACK_CHECK })
++    if isa is .Arm64 { sorted.push(Import { provider: .System, name: STACK_CHECK }) }
+     sorted.sort_by(|a: Import, b: Import| -> Ordering { import_order(a, b.provider, b.name) })
+     let out = Imports { rpath: clean_rpath }
+     let bytes: u64 = 1
+@@ -85,10 +85,11 @@ priv fn import_plan(names: Vec<Import>, rpath: str) -> Imports fails { blood.dev
+ 
+ priv fn dylib_command_size(path: str) -> u64 { round_up(24 + path.len() + 1, 8) }
+ 
+-priv fn stub_start(imports: Imports) -> u64 {
++priv fn stub_start(imports: Imports, isa: MachIsa = .Arm64) -> u64 {
+     // mach_header_64, five segment commands and five section records, two
+     // link commands, symtab/dysymtab, dyld, build version, main, signature.
+     let end: u64 = 32 + 5 * 72 + 5 * 80 + 2 * 16 + 24 + 80 + 32 + 24 + 24 + 16
++    if isa is .Intel { end += 80 } // __DATA_CONST,__blood_refs: stable entry addresses
+     end += dylib_command_size(SYSTEM_PATH)
+     if imports.rpath != "" {
+         end += dylib_command_size(RUNTIME_PATH) + round_up(12 + imports.rpath.len() + 1, 8)
+@@ -96,11 +97,11 @@ priv fn stub_start(imports: Imports) -> u64 {
+     round_up(end, 16)
+ }
+ 
+-priv fn rodata_start(imports: Imports) -> u64 {
+-    round_up(stub_start(imports) + 12 * imports.names.len(), 16)
++priv fn rodata_start(imports: Imports, isa: MachIsa = .Arm64) -> u64 {
++    round_up(stub_start(imports, isa) + stub_stride(isa) * imports.names.len(), 16)
+ }
+ 
+-priv fn import_stub(imports: Imports, provider: Provider, name: str) -> u64 fails { blood.dev.BackendFault } {
++priv fn import_index(imports: Imports, provider: Provider, name: str) -> u64 fails { blood.dev.BackendFault } {
+     let lo: u64 = 0
+     let hi = imports.names.len()
+     while lo < hi {
+@@ -108,8 +109,12 @@ priv fn import_stub(imports: Imports, provider: Provider, name: str) -> u64 fail
+         match import_order(imports.names[mid], provider, name) {
+             .Less => lo = mid + 1
+             .Greater => hi = mid
+-            .Equal => return stub_start(imports) + 12 * mid
++            .Equal => return mid
+         }
+     }
+     fail invalid("unplanned import $name; cold rebuild required")
+ }
++
++priv fn import_stub(imports: Imports, provider: Provider, name: str, isa: MachIsa = .Arm64) -> u64 fails { blood.dev.BackendFault } {
++    stub_start(imports, isa) + stub_stride(isa) * import_index(imports, provider, name)?
++}
+diff --git a/compiler/dev_arm64/incremental.blood b/compiler/dev_arm64/incremental.blood
+index f2ec1a2..7a7d629 100644
+--- a/compiler/dev_arm64/incremental.blood
++++ b/compiler/dev_arm64/incremental.blood
+@@ -28,11 +28,11 @@ priv fn tx_pointer(mut tx: Transaction, at: u64, value: u64) {
+     tx.edits.push(Edit { at, bytes })
+ }
+ 
+-priv fn stage_function(mut tx: Transaction, img: Image, obj: compiler.ObjImage) fails { blood.dev.BackendFault } {
++priv fn stage_function(mut tx: Transaction, img: Image, obj: compiler.ObjImage, isa: MachIsa) fails { blood.dev.BackendFault } {
+     let name = obj.symbols[0].name
+     if tx.updates.contains(name) { fail invalid("duplicate edit $name") }
+     let sym = img.functions.get(name) ?? fail invalid("missing edited definition $name")
+-    let size = obj.text.len()
++    let size = if isa is .Intel { intel_size(obj)? } else { obj.text.len() }
+     if size > sym.capacity {
+         let added = sym.capacity == 0
+         if !added { tx.stats.overflowed_slot = true }
+@@ -40,8 +40,8 @@ priv fn stage_function(mut tx: Transaction, img: Image, obj: compiler.ObjImage)
+         sym.body = slot_start(tx.space.tail,sym.capacity)
+         tx.space.tail = sym.body + sym.capacity
+         if tx.space.tail > img.mach.got { fail too_large("code reserve exhausted; cold rebuild required") }
+-        tx_pointer(mut tx, dispatch_offset(img.mach,sym),dispatch_value(img.mach,sym))
+-        let at = symbol_at(img.mach, sym)
++        tx_pointer(mut tx, dispatch_offset(img.mach,sym,isa),dispatch_value(img.mach,sym,isa))
++        let at = symbol_at(img.mach, sym, isa)
+         if added {
+             let names = tx.space.names
+             let (rows, text) = function_rows(img.mach, name, sym, mut tx.space)?
+@@ -49,25 +49,25 @@ priv fn stage_function(mut tx: Transaction, img: Image, obj: compiler.ObjImage)
+             tx.edits.push(Edit { at: names, bytes: text })
+         } else { tx_pointer(mut tx, at + 8, BASE_VM + sym.body) }
+     }
+-    let bytes = relocate(obj, img.functions, img.imports, sym.body)?
++    let bytes = if isa is .Intel { intel_relocate(obj, img.functions, img.imports, img.mach, sym.body)? } else { relocate(obj, img.functions, img.imports, sym.body)? }
+     tx.stats.functions_compiled += 1
+-    tx.stats.bytes_compiled += size
++    tx.stats.bytes_compiled += obj.text.len() + obj.rodata.len()
+     // Do not dirty the unreachable suffix of a shortened body.
+     tx.edits.push(Edit { at: sym.body, bytes })
+     tx.updates.insert(name.clone(), sym)
+ }
+ 
+-priv fn stage_batch(mut tx: Transaction, mut img: Image, objects: Vec<compiler.ObjImage>) fails { blood.dev.BackendFault } {
++priv fn stage_batch(mut tx: Transaction, mut img: Image, objects: Vec<compiler.ObjImage>, isa: MachIsa = .Arm64) fails { blood.dev.BackendFault } {
+     for obj in objects {
+-        let name = definition(obj)?
++        let name = definition(obj, isa)?
+         if img.functions.contains(name) { continue }
+         let entry = tx.space.entries
+         if entry >= tx.space.entries_end { fail too_large("no free entry") }
+-        tx.space.entries += 8
++        tx.space.entries += entry_stride(isa)
+         tx.functions.push(name.clone())
+         img.functions.insert(name, Symbol { entry })
+     }
+-    for obj in objects { stage_function(mut tx, img, obj)? }
++    for obj in objects { stage_function(mut tx, img, obj, isa)? }
+ }
+ 
+ /// Only changed and newly reached bodies are passed to the linker. A stale
+@@ -81,11 +81,11 @@ pub fn patch_objects(mut img: Image, objects: Vec<compiler.ObjImage>) -> Backend
+     }
+ }
+ 
+-priv fn patch_profile(mut img: Image, objects: Vec<compiler.ObjImage>) -> BackendStats needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { blood.dev.BackendFault } {
++priv fn patch_profile(mut img: Image, objects: Vec<compiler.ObjImage>, isa: MachIsa = .Arm64) -> BackendStats needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { blood.dev.BackendFault } {
+     let start = now()
+     let tx = transaction(img)
+     let next = try {
+-        stage_batch(mut tx, mut img, objects)?
++        stage_batch(mut tx, mut img, objects, isa)?
+         tx.stats.compile_ns = now() - start
+         clone_and_swap(img,tx.edits,mut tx.stats)?
+     } catch { e => {
+@@ -103,3 +103,10 @@ priv fn patch_profile(mut img: Image, objects: Vec<compiler.ObjImage>) -> Backen
+     img.stats = tx.stats
+     tx.stats
+ }
++
++/// Same checked clone/patch/sign/rename transaction as Apple Silicon. The
++/// architecture-typed wrapper keeps relocation, stride and CPU in agreement.
++pub fn patch_intel_objects(mut img: IntelMachImage, objects: Vec<compiler.ObjImage>) -> BackendStats needs { std.os.Libc } fails { blood.dev.BackendFault } {
++    intel_image_format(img)?
++    provide { std.sys.Host } { patch_profile(mut img.inner, objects, .Intel)? }
++}
+diff --git a/compiler/dev_arm64/intel_code.blood b/compiler/dev_arm64/intel_code.blood
+new file mode 100644
+index 0000000..92f2098
+--- /dev/null
++++ b/compiler/dev_arm64/intel_code.blood
+@@ -0,0 +1,67 @@
++/// x86_64-Darwin instructions used by the Mach-O development image. The PC of
++/// each disp32 is the following instruction. All values here are image-relative:
++/// sliding the whole image never changes a byte of executable code.
++namespace blood.dev_arm64;
++
++pub const INTEL_ENTRY_BYTES: u64 = 16
++const INTEL_STUB_BYTES: u64 = 6
++const INTEL_VM_PAGE: u64 = 4096
++
++/// Decline rather than truncating a signed RIP-relative displacement.
++priv fn intel_disp(target: u64, end: u64) -> u32 fails { blood.dev.BackendFault } {
++    compiler.reloc_rel32(target, end) ?? fail too_large("x86_64 Mach-O RIP-relative displacement")
++}
++
++priv fn intel_room(b: std.bytes.Bytes, at: u64, n: u64) fails { blood.dev.BackendFault } {
++    if at > b.len() || n > b.len() - at { fail invalid("x86_64 Mach-O instruction outside image") }
++}
++
++/// Tail-call the Program provider without a synthetic call frame. dyld's first
++/// three SysV arguments (RDI, RSI, RDX) remain untouched; RCX and R8 receive
++/// the Mach header and the start of the immutable entry table respectively.
++fn intel_put_main(mut b: std.bytes.Bytes, pc: u64, header: u64, first: u64, run_stub: u64) fails { blood.dev.BackendFault } {
++    intel_room(b, pc, 19)?
++    let h = intel_disp(header, pc + 7)?
++    let e = intel_disp(first, pc + 14)?
++    let r = intel_disp(run_stub, pc + 19)?
++    b.copy_from_slice(pc, b"\x48\x8d\x0d", 0, 3) // leaq header(%rip), %rcx
++    b.put_u32_le(pc + 3, h)
++    b.copy_from_slice(pc + 7, b"\x4c\x8d\x05", 0, 3) // leaq first(%rip), %r8
++    b.put_u32_le(pc + 10, e)
++    b.set(pc + 14, 0xe9) // jmp run_stub
++    b.put_u32_le(pc + 15, r)
++}
++
++/// A standard six-byte Mach-O symbol stub: jmpq *slot(%rip). dyld binds
++/// the GOT, never text. This also works for a function with variadic %al.
++fn intel_put_stub(mut b: std.bytes.Bytes, pc: u64, got_slot: u64) fails { blood.dev.BackendFault } {
++    intel_room(b, pc, INTEL_STUB_BYTES)?
++    let rel = intel_disp(got_slot, pc + INTEL_STUB_BYTES)?
++    b.put_u16_le(pc, 0x25ff)
++    b.put_u32_le(pc + 2, rel)
++}
++
++/// LEA of this function's *cell*, not its mutable body, followed by a
++/// tail jump to the shared dispatcher. No push/call/ret trick: the stack,
++/// including red zone and return address, is exactly as the caller left it.
++fn intel_put_entry(mut b: std.bytes.Bytes, pc: u64, cell: u64, dispatcher: u64) fails { blood.dev.BackendFault } {
++    intel_room(b, pc, INTEL_ENTRY_BYTES)?
++    let c = intel_disp(cell, pc + 7)?
++    let d = intel_disp(dispatcher, pc + 12)?
++    b.copy_from_slice(pc, b"\x4c\x8d\x1d", 0, 3) // leaq cell(%rip), %r11
++    b.put_u32_le(pc + 3, c)
++    b.set(pc + 7, 0xe9)
++    b.put_u32_le(pc + 8, d)
++    b.put_u32_le(pc + 12, 0x00401f0f) // nopl 0(%rax)
++}
++
++/// Cell = signed (body - cell). Replacing a body only changes these data
++/// bytes, not callers, captured entries, executable thunks, or dyld fixups.
++/// Both instructions together touch only the ABI's scratch register R11
++/// and flags; in particular %al, SIMD arguments and sret pointers survive.
++fn intel_put_dispatcher(mut b: std.bytes.Bytes, pc: u64) fails { blood.dev.BackendFault } {
++    intel_room(b, pc, 8)?
++    b.copy_from_slice(pc, b"\x4d\x03\x1b\x41\xff\xe3\x0f\x0b", 0, 8) // addq (%r11),%r11; jmpq *%r11; ud2
++}
++
++fn intel_cell_value(body: u64, cell: u64) -> u64 { body.wrapping_sub(cell) }
+diff --git a/compiler/dev_arm64/intel_code_tests.blood b/compiler/dev_arm64/intel_code_tests.blood
+new file mode 100644
+index 0000000..4c85384
+--- /dev/null
++++ b/compiler/dev_arm64/intel_code_tests.blood
+@@ -0,0 +1,28 @@
++namespace blood.dev_arm64;
++
++test "Intel Mach-O entry, import stub, and sysv Program entry preserve bounded rip-relative layout" {
++    let b = std.bytes.Bytes.zeroed(640)
++    intel_put_main(mut b, 128, 0, 256, 32)?
++    intel_put_stub(mut b, 32, 600)?
++    intel_put_dispatcher(mut b, 192)?
++    intel_put_entry(mut b, 256, 608, 192)?
++    assert b.view_range(128,147).eq(b"\x48\x8d\x0d\x79\xff\xff\xff\x4c\x8d\x05\x72\x00\x00\x00\xe9\x8d\xff\xff\xff")
++    assert b.view_range(32,38).eq(b"\xff\x25\x32\x02\x00\x00")
++    assert b.view_range(192,200).eq(b"\x4d\x03\x1b\x41\xff\xe3\x0f\x0b")
++    assert b.view_range(256,272).eq(b"\x4c\x8d\x1d\x59\x01\x00\x00\xe9\xb4\xff\xff\xff\x0f\x1f\x40\x00")
++    assert 608u64.wrapping_add(intel_cell_value(320,608)) == 320
++    assert 32u64.wrapping_add(intel_cell_value(640,32)) == 640
++}
++
++test "Intel Mach-O refuses out-of-range and truncated thunks without partial writes" {
++    let b = std.bytes.Bytes.zeroed(32)
++    assert intel_disp(0,0x8000_0000)? == 0x8000_0000u32
++    assert intel_disp(0x7fff_ffff,0)? == 0x7fff_ffffu32
++    assert (try intel_disp(0,0x8000_0001)) is .Err(.LayoutOverflow(_))
++    assert (try intel_put_stub(mut b, 0, 0x8000_0006)) is .Err(.LayoutOverflow(_))
++    assert (try intel_put_entry(mut b, 16, 24, 0x8000_001c)) is .Err(.LayoutOverflow(_))
++    assert (try intel_put_main(mut b, 0, 1, 2, 0x8000_0013)) is .Err(.LayoutOverflow(_))
++    assert (try intel_put_dispatcher(mut b, std.u64.MAX)) is .Err(.InvalidIr(_))
++    assert (try intel_put_stub(mut b, 27, 0)) is .Err(.InvalidIr(_))
++    assert b.view_of().eq(std.bytes.Bytes.zeroed(32).view_of())
++}
+diff --git a/compiler/dev_arm64/intel_dyld_tests.blood b/compiler/dev_arm64/intel_dyld_tests.blood
+new file mode 100644
+index 0000000..69ec0ea
+--- /dev/null
++++ b/compiler/dev_arm64/intel_dyld_tests.blood
+@@ -0,0 +1,49 @@
++/// A native Intel-only acceptance gate. Linux cross-format tests and Rosetta on
++/// arm64 are not evidence of a successful Darwin hardware/APFS run.
++namespace blood.dev_arm64;
++
++test "native Intel macOS dyld and APFS run signed cold and warm Mach-O, preserving a frozen snapshot" {
++    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.os.FdAtSys } {
++        if !std.os.macos() || std.os.host_arch() != .Some(.X86_64) { return }
++        let translated = run_tool("/usr/sbin/sysctl", ["-in", "sysctl.proc_translated"])?
++        assert translated.trim() != "1" // a translated process is not an Intel hardware receipt
++        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
++        let tmp = std.os.temp_dir(root, "blood-intel-pub")?
++        defer { std.sys.Fs.remove_tree(tmp) ?? () }
++        let dir = std.sys.Fs.resolve(tmp)?
++        let cc = "$dir/provider.c"
++        // This minimal fixture provides only the test bridge; it is not the
++        // full upstream Program runtime. Dyld, code signing and APFS are real.
++        write_text(cc, std.text.join([
++            "typedef int (*Body)(void);",
++            "int blood_dev_run(int ac,char **av,char **ep,const unsigned char *h,unsigned char *e) {",
++            "  if(ac!=2 || !av || !av[1] || !ep || !h || h[0]!=0xcf || h[4]!=7 || !e) return 11;",
++            "  int warm=av[1][0]=='w', want=warm?42:41;",
++            "  if(((Body)(e+0))()!=want || ((Body)(e+48))()!=want) return 12;",
++            "  Body cap=((Body (*)(void))(e+32))(); if(cap!=(Body)(e+16)||cap()!=want) return 13;",
++            "  if(((Body)(e+64))()!=77 || ((Body)(e+80))()!=99 || ((int(*)(int))(e+96))(-9)!=9) return 14;",
++            "  if(warm && ((Body)(e+112))()!=42) return 15; return 0;\n}"
++        ], "\n"))?
++        let so = "$dir/libblood_rt_dev.dylib"
++        let _ = run_tool("/usr/bin/xcrun", ["clang", "-arch", "x86_64", "-mmacosx-version-min=14.0", "-O2", "-dynamiclib", "-Wl,-install_name,@rpath/libblood_rt_dev.dylib", cc, "-o", so.clone()])?
++        let _ = run_tool("/usr/bin/codesign", ["-s", "-", "--force", so])?
++        let p = Provisioned { dir: dir.clone(), exports: ["blood_dev_run"] }
++        let live = "$dir/active"
++        let img = publish_intel_objects(intel_test_objects(), p, live)?
++        verify_signature(live)?
++        let _ = run_tool(live,["cold"])?
++        let frozen = snapshot_intel(img, "$dir/frozen")?
++        let original = img.inode()
++        let bad = intel_test_obj("_ext",[0xffu8,0x25,0,0,0,0],[intel_test_reloc(2,"_unplanned",.GotPcRel)])
++        assert (try patch_intel_objects(mut img, [bad])) is .Err(.InvalidIr(_))
++        assert (std.sys.Fs.stat(live)?).inode == original
++        let added = intel_test_obj("_added", [0xe9u8,0,0,0,0], [intel_test_reloc(1,"_value",.Plt32)])
++        let stats = patch_intel_objects(mut img,[intel_test_value(42,128),added])?
++        assert stats.overflowed_slot && stats.functions_compiled == 2 && stats.pages_rehashed > 0
++        assert img.inode() != original && img.size() == frozen.size()
++        verify_signature(live)?
++        let _ = run_tool(live,["warm"])?
++        verify_signature(frozen.path())?
++        let _ = run_tool(frozen.path(),["cold"])?
++    }
++}
+diff --git a/compiler/dev_arm64/intel_image_tests.blood b/compiler/dev_arm64/intel_image_tests.blood
+new file mode 100644
+index 0000000..1e64827
+--- /dev/null
++++ b/compiler/dev_arm64/intel_image_tests.blood
+@@ -0,0 +1,86 @@
++namespace blood.dev_arm64;
++
++fn intel_test_obj(name: str, move code: Vec<u8>, move rels: Vec<compiler.RelocSite>) -> compiler.ObjImage {
++    compiler.ObjImage { target: .X86_64, text: move code, rodata: [], symbols: [compiler.ObjSymDef { name: name.clone(), section: .Text, kind: .Global, at: 0 }], relocs: move rels }
++}
++fn intel_test_reloc(at: u64, symbol: str, kind: compiler.RelocKind) -> compiler.RelocSite {
++    compiler.RelocSite { section: .Text, at, symbol: symbol.clone(), kind, addend: -4 }
++}
++fn intel_test_pool(name: str, n: u8) -> compiler.ObjImage {
++    let o = intel_test_obj(name, [0x48u8,0x8d,0x05,0,0,0,0,0x0f,0xb6,0x00,0xc3], [intel_test_reloc(3,"x64data0",.Pc32)])
++    o.rodata.push(n)
++    o.symbols.push(compiler.ObjSymDef { name: "x64data0", section: .Rodata, kind: .Local, at: 0 })
++    o
++}
++fn intel_test_value(n: u8, extra: u64) -> compiler.ObjImage {
++    let t: Vec<u8> = [0xb8u8,n,0,0,0,0xc3]
++    for _ in 0..extra { t.push(0x90) }
++    intel_test_obj("_value", move t, [])
++}
++fn intel_test_objects() -> Vec<compiler.ObjImage> {
++    [intel_test_obj("_call", [0x48u8,0x83,0xec,8,0xff,0x15,0,0,0,0,0x48,0x83,0xc4,8,0xc3], [intel_test_reloc(6,"_value",.GotPcRel)]),
++     intel_test_value(41,0),
++     intel_test_obj("_capture", [0x48u8,0x8b,0x05,0,0,0,0,0xc3], [intel_test_reloc(3,"_value",.GotPcRel)]),
++     intel_test_obj("_forward", [0xe9u8,0,0,0,0], [intel_test_reloc(1,"_value",.Plt32)]),
++     intel_test_pool("_pool1",77), intel_test_pool("_pool2",99),
++     intel_test_obj("_ext", [0xffu8,0x25,0,0,0,0], [intel_test_reloc(2,"_abs",.GotPcRel)])]
++}
++
++test "Intel Mach-O cold materialization sets Intel ABI and relinks only a moved body's data slot" {
++    let p = Provisioned { dir: "/tmp/blood-intel-test-provider", exports: ["blood_dev_run"] }
++    let (img,b) = materialize(intel_test_objects(), p, "unused", .Intel)?
++    assert std.bytes.load_u32_le(b.view_of(),4) == binfmt.CPU_TYPE_X86_64
++    assert std.bytes.load_u32_le(b.view_of(),8) == 3 && std.bytes.load_u32_le(b.view_of(),12) == binfmt.MH_EXECUTE
++    assert img.mach.got % INTEL_VM_PAGE == 0 && img.mach.data % INTEL_VM_PAGE == 0
++    let v = img.functions.get("_value") ?? fail invalid("fixture missing _value")
++    let cell = dispatch_offset(img.mach,v,.Intel)
++    let ref = intel_got_for_entry(img.mach,img.imports,v)?
++    assert std.bytes.load_u64_le(b.view_of(),ref) & 0x0f_ffff_ffffu64 == v.entry
++    assert cell.wrapping_add(std.bytes.load_u64_le(b.view_of(),cell)) == v.body
++    let tx = transaction(img)
++    stage_batch(mut tx,mut img,[intel_test_value(42,128)],.Intel)?
++    let v2 = tx.updates.get("_value") ?? fail invalid("fixture lost edited body")
++    assert tx.stats.overflowed_slot && v2.entry == v.entry && v2.body != v.body
++    assert tx.edits.len() == 3 && tx.edits[0].at == cell && tx.edits[1].at == symbol_at(img.mach,v,.Intel) + 8
++    assert tx.edits[2].at == v2.body
++    assert cell.wrapping_add(std.bytes.load_u64_le(tx.edits[0].bytes.view_of(),0)) == v2.body
++    // Immutable entry bytes and chained GOT rebases are not transaction edits.
++}
++
++test "Intel Mach-O binder refuses malformed ranges, unsupported fixups, unplanned imports and duplicate symbols" {
++    let p = Provisioned { dir: "/tmp/blood-intel-test-provider", exports: ["blood_dev_run"] }
++    let (img,_) = materialize(intel_test_objects(),p,"unused",.Intel)?
++    let sym = img.functions.get("_ext") ?? fail invalid("fixture")
++    let bad = intel_test_obj("_ext",[0xffu8,0x25,0,0,0,0],[intel_test_reloc(2,"_missing_new_import",.GotPcRel)])
++    assert (try intel_relocate(bad,img.functions,img.imports,img.mach,sym.body)) is .Err(.InvalidIr(_))
++    bad.relocs[0].symbol = "_abs"
++    bad.relocs.push(intel_test_reloc(2,"_abs",.GotPcRel))
++    assert (try intel_relocate(bad,img.functions,img.imports,img.mach,sym.body)) is .Err(.InvalidIr(_))
++    bad.relocs = [intel_test_reloc(4,"_abs",.GotPcRel)]
++    assert (try intel_relocate(bad,img.functions,img.imports,img.mach,sym.body)) is .Err(.InvalidIr(_))
++    bad.relocs = [intel_test_reloc(2,"_abs",.Abs64)]
++    assert (try intel_relocate(bad,img.functions,img.imports,img.mach,sym.body)) is .Err(.InvalidIr(_))
++    bad.relocs = [intel_test_reloc(2,"_abs",.Pc32)]
++    assert (try intel_relocate(bad,img.functions,img.imports,img.mach,sym.body)) is .Err(.InvalidIr(_))
++    bad.symbols.push(bad.symbols[0].clone())
++    assert (try intel_definition(bad)) is .Err(.InvalidIr(_))
++}
++
++test "Intel Mach-O bind-to-rebase transitions and chain restarts respect four KiB pages" {
++    // Independently exercise the 511/512 boundary even on a 16 KiB host.
++    let rows: Vec<Import> = []
++    for i in 0..510u64 { rows.push(Import { provider: .System, name: "fixture_$i" }) }
++    let imports = import_plan(rows, "", .Intel)?
++    let m = mach_layout(imports, 8192, 32768, 16+8*8, 0, .Intel)?
++    let b = mach_header(m,imports,.Intel)?
++    b.resize(m.size,0)
++    chained_imports(mut b,m,imports,.Intel)?
++    assert std.bytes.load_u32_le(b.view_of(),m.link + 76) == 2
++    let last_bind = std.bytes.load_u64_le(b.view_of(),m.got+8*509)
++    assert last_bind == 0x80100000000001fdu64
++    let first = m.main + ENTRIES_AT
++    assert std.bytes.load_u64_le(b.view_of(),m.got+8*510) == (2u64 << 51) | first
++    assert std.bytes.load_u64_le(b.view_of(),m.got+8*511) == first+INTEL_ENTRY_BYTES
++    assert std.bytes.load_u64_le(b.view_of(),m.got+8*512) == (2u64 << 51) | (first+2*INTEL_ENTRY_BYTES)
++    assert std.bytes.load_u64_le(b.view_of(),m.got+8*517) == first+7*INTEL_ENTRY_BYTES
++}
+diff --git a/compiler/dev_arm64/intel_reloc.blood b/compiler/dev_arm64/intel_reloc.blood
+new file mode 100644
+index 0000000..70110a5
+--- /dev/null
++++ b/compiler/dev_arm64/intel_reloc.blood
+@@ -0,0 +1,95 @@
++/// File-image relocation of the exact object emitted by the Intel native
++/// Program lowerer. A unit has one exported text body and optional local
++/// literal-pool symbols; local pool names are scoped to the object.
++namespace blood.dev_arm64;
++
++priv fn intel_pool_at(obj: compiler.ObjImage) -> u64 { round_up(obj.text.len(), 16) }
++
++priv fn intel_size(obj: compiler.ObjImage) -> u64 fails { blood.dev.BackendFault } {
++    let t = obj.text.len()
++    let r = obj.rodata.len()
++    if t > 0x7fff_ffff || r > 0x7fff_ffff { fail too_large("Intel unit size") }
++    let n = if r == 0 { t } else { intel_pool_at(obj) + r }
++    if n > 0x7fff_ffff { fail too_large("Intel unit size") }
++    n
++}
++
++priv fn intel_darwin_name(name: str) -> bool { name.len() > 1 && name.starts_with("_") && !name.contains("\0") }
++
++priv fn intel_definition(obj: compiler.ObjImage) -> str fails { blood.dev.BackendFault } {
++    if obj.target != .X86_64 || obj.symbols.len() == 0 || obj.text.is_empty() { fail invalid("expected a single Intel Mach text body") }
++    let _ = intel_size(obj)?
++    let first = obj.symbols[0]
++    if first.kind != .Global || first.section != .Text || first.at != 0 || !intel_darwin_name(first.name) { fail invalid("missing Intel Mach definition") }
++    let names = Set.new<str>()
++    let _ = names.insert_str_view(first.name)
++    for i in 1..obj.symbols.len() {
++        let s = obj.symbols[i]
++        if s.name.is_empty() || s.name.contains("\0") || !names.insert_str_view(s.name) { fail invalid("invalid or duplicate Intel symbol") }
++        match s.kind {
++            .Global => fail invalid("multiple definitions in editable Intel unit")
++            .Undefined => if !intel_darwin_name(s.name) || s.at != 0 { fail invalid("invalid Intel import") }
++            .Local => if s.at > (if s.section is .Text { obj.text.len() } else { obj.rodata.len() }) { fail invalid("Intel local symbol outside section") }
++        }
++    }
++    first.name.clone()
++}
++
++priv fn intel_locals(obj: compiler.ObjImage) -> Map<str, compiler.ObjSymDef> {
++    let locals = Map.new<str, compiler.ObjSymDef>()
++    for s in obj.symbols { if s.kind is .Local { locals.insert_str_view(s.name, s.clone()) } }
++    locals
++}
++
++priv fn intel_import_index(imports: Imports, sym: str) -> u64 fails { blood.dev.BackendFault } {
++    let name = external_name(sym)?
++    if !name.starts_with("blood_dev_") {
++        if (try import_index(imports, .Runtime, name)) is .Ok(k) { return k }
++        return import_index(imports, .System, name)?
++    }
++    import_index(imports, .Runtime, name)?
++}
++
++/// The mutable cell stores only a slide-invariant body delta. The compiler
++/// also needs an ordinary pointer for mov/call *foo@GOTPCREL(%rip); dyld
++/// rebases readonly __blood_refs to stable entries, never mutable bodies.
++priv fn intel_got_for_entry(m: Mach, imports: Imports, sym: Symbol) -> u64 fails { blood.dev.BackendFault } {
++    let first = m.main + ENTRIES_AT
++    if sym.entry < first || (sym.entry - first) % INTEL_ENTRY_BYTES != 0 { fail invalid("Intel entry index") }
++    let slot = (sym.entry - first) / INTEL_ENTRY_BYTES
++    if m.locals == 0 || slot >= (m.locals - 1) / 2 { fail invalid("Intel entry outside table") }
++    m.got + 8 * (imports.names.len() + slot)
++}
++
++priv fn intel_relocate(obj: compiler.ObjImage, functions: Map<str,Symbol>, imports: Imports, m: Mach, body: u64) -> std.bytes.Bytes fails { blood.dev.BackendFault } {
++    let size = intel_size(obj)?
++    if body > m.got || size > m.got - body { fail invalid("Intel body outside text reservation") }
++    let bytes = std.bytes.Bytes.zeroed(size)
++    bytes.copy_from_slice(0, obj.text.view_of(), 0, obj.text.len())
++    let pool = intel_pool_at(obj)
++    if obj.rodata.len() != 0 { bytes.copy_from_slice(pool, obj.rodata.view_of(), 0, obj.rodata.len()) }
++    let locals = intel_locals(obj)
++    let seen = Set.new<u64>()
++    for r in obj.relocs {
++        let n = if r.section is .Text { obj.text.len() } else { obj.rodata.len() }
++        if r.at > n || 4 > n - r.at { fail invalid("Intel relocation outside section") }
++        // These are exactly the forms the x64 Program assembler uses. Never
++        // write an absolute pointer into RX text or invent a stub for an
++        // unidentifiable external PC-relative data reference.
++        if !(r.kind is .Pc32 | .Plt32 | .GotPcRel) || r.addend != -4 { fail invalid("unsupported Intel image relocation") }
++        let field = (if r.section is .Text { 0u64 } else { pool }) + r.at
++        for i in 0..4u64 { if !seen.insert(field + i) { fail invalid("overlapping Intel relocation") } }
++        let target = if locals.lookup(r.symbol) is .Some(local) {
++            if r.kind is .GotPcRel || (r.kind is .Plt32 && local.section != .Text) { fail invalid("invalid Intel local pointer") }
++            body + (if local.section is .Text { 0u64 } else { pool }) + local.at
++        } else if functions.lookup(r.symbol) is .Some(sym) {
++            if r.kind is .GotPcRel { intel_got_for_entry(m, imports, sym)? } else { sym.entry }
++        } else {
++            if !intel_darwin_name(r.symbol) || r.kind is .Pc32 { fail invalid("unknown Intel PC-relative target") }
++            let idx = intel_import_index(imports, r.symbol)?
++            if r.kind is .GotPcRel { m.got + 8 * idx } else { stub_start(imports, .Intel) + INTEL_STUB_BYTES * idx }
++        }
++        bytes.put_u32_le(field, intel_disp(target, body + field + 4)?)
++    }
++    bytes
++}
+diff --git a/compiler/dev_arm64/macho.blood b/compiler/dev_arm64/macho.blood
+index bd43160..9d21ae4 100644
+--- a/compiler/dev_arm64/macho.blood
++++ b/compiler/dev_arm64/macho.blood
+@@ -1,9 +1,17 @@
+-/// Thin, position-independent arm64 MH_EXECUTE. File and virtual offsets
++/// Thin, position-independent Darwin MH_EXECUTE. File and virtual offsets
+ /// coincide except for the preferred 4 GiB slide and the __PAGEZERO guard.
+ /// Stub and rodata placement is fixed before code size is known; only the
+ /// GOT, writable tables and linkedit follow the executable reservation.
+ namespace blood.dev_arm64;
+ 
++/// Keep Intel images in a separate typed receipt; do not alter the existing
++/// packed ARM layout or let a missing architecture tag enable Intel.
++@derive(Eq, Copy)
++enum MachIsa { Arm64, Intel }
++priv fn stub_stride(isa: MachIsa) -> u64 { if isa is .Intel { INTEL_STUB_BYTES } else { 12 } }
++priv fn entry_stride(isa: MachIsa) -> u64 { if isa is .Intel { INTEL_ENTRY_BYTES } else { 8 } }
++priv fn vm_page(isa: MachIsa) -> u64 { if isa is .Intel { INTEL_VM_PAGE } else { VM_PAGE } }
++
+ const BASE_VM: u64 = 0x100000000
+ pub const VM_PAGE: u64 = 16384
+ const TEXT_SECTION: u32 = 3 // stubs, rodata, text
+@@ -28,12 +36,17 @@ pub struct Mach {
+ priv fn bind_start(pages: u64) -> u64 { round_up(56 + 22 + 2 * pages, 8) }
+ priv fn pool_start(pages: u64, count: u64) -> u64 { round_up(bind_start(pages) + 4 * count, 8) }
+ 
+-priv fn mach_layout(imports: Imports, main: u64, text_end: u64, data_size: u64, name_bytes: u64) -> Mach fails { blood.dev.BackendFault } {
+-    if main < rodata_start(imports) || main >= text_end || main & 15 != 0 { fail invalid("bad text range") }
++priv fn mach_layout(imports: Imports, main: u64, text_end: u64, data_size: u64, name_bytes: u64, isa: MachIsa = .Arm64) -> Mach fails { blood.dev.BackendFault } {
++    if main < rodata_start(imports, isa) || main >= text_end || main & 15 != 0 { fail invalid("bad text range") }
+     if text_end > 0xffffffff || data_size > 0xffffffff || name_bytes > 0xffffffff { fail too_large("Mach-O offsets") }
+     let count = imports.names.len()
+-    let pages = round_up(8 * count, VM_PAGE) / VM_PAGE
+-    if pages == 0 || pages > 65535 || count > 0x1000000 { fail too_large("chained bind count") }
++    let page = vm_page(isa)
++    let slots = (larger(16, data_size) - 16) / 8
++    // On Intel each stable address-taken entry has one chained rebase after the
++    // imported pointers. These are dyld's immutable cells, not the body dispatch cells.
++    let local_refs = if isa is .Intel { slots } else { 0u64 }
++    let pages = round_up(8 * (count + local_refs), page) / page
++    if count == 0 || pages == 0 || pages > 65535 || count > 0x1000000 { fail too_large("chained bind count") }
+     // `dyld_chained_import.name_offset` is 23 bits (bits 9..31, after the 8-bit ordinal and
+     // 1-bit weak flag); each entry starts at `1 + pool` and adds `_` + name + NUL.
+     let pool: u64 = 0
+@@ -43,14 +56,14 @@ priv fn mach_layout(imports: Imports, main: u64, text_end: u64, data_size: u64,
+         if step > 0xffffffffu64 - pool { fail too_large("Mach-O import name pool exceeds 4 GiB") }
+         pool += step
+     }
+-    let got = round_up(text_end, VM_PAGE)
+-    let data = got + pages * VM_PAGE
+-    let link = data + round_up(larger(16, data_size), VM_PAGE)
++    let got = round_up(text_end, page)
++    let data = got + pages * page
++    let link = data + round_up(larger(16, data_size), page)
++    if isa is .Intel && link > 0x7fff_ffff { fail too_large("x86_64 Mach-O RIP-relative image") }
+     let trie = link + round_up(pool_start(pages, count) + 1 + pool, 8)
+     let symtab = trie + 32
+     // One dispatcher and two local rows per immutable entry (including
+     // spare entries). The n_value field can move without moving its name.
+-    let slots = (larger(16, data_size) - 16) / 8
+     let locals = 1 + 2 * slots
+     let indirect = symtab + 16 * (locals + 1 + count)
+     let strings = indirect + 8 * count
+@@ -72,11 +85,11 @@ priv fn lc(mut b: std.bytes.Bytes, cmd: u32, size: u32) {
+     b.push_u32_le(size)
+ }
+ 
+-priv fn segment(mut b: std.bytes.Bytes, name: str, at: u64, size: u64, prot: u32, count: u32, flags: u32) {
++priv fn segment(mut b: std.bytes.Bytes, name: str, at: u64, size: u64, prot: u32, count: u32, flags: u32, page: u64) {
+     lc(mut b, 0x19, 72 + 80 * count)
+     fixed(mut b, name, 16)
+     b.push_u64_le(if prot == 0 { 0 } else { BASE_VM + at })
+-    b.push_u64_le(if prot == 0 { BASE_VM } else { round_up(size, VM_PAGE) })
++    b.push_u64_le(if prot == 0 { BASE_VM } else { round_up(size, page) })
+     b.push_u64_le(at)
+     b.push_u64_le(size)
+     b.push_u32_le(prot)
+@@ -115,29 +128,33 @@ priv fn load_dylib(mut b: std.bytes.Bytes, path: str) {
+     fixed(mut b, path, size - 24)
+ }
+ 
+-priv fn mach_header(m: Mach, imports: Imports) -> std.bytes.Bytes fails { blood.dev.BackendFault } {
+-    let stubs = stub_start(imports)
+-    let rodata = rodata_start(imports)
++priv fn mach_header(m: Mach, imports: Imports, isa: MachIsa = .Arm64) -> std.bytes.Bytes fails { blood.dev.BackendFault } {
++    let stubs = stub_start(imports, isa)
++    let rodata = rodata_start(imports, isa)
++    let page = vm_page(isa)
+     let count = imports.names.len()
+     let b = std.bytes.Bytes.with_capacity(stubs)
+     b.push_u32_le(binfmt.MH_MAGIC_64)
+-    b.push_u32_le(binfmt.CPU_TYPE_ARM64)
+-    b.push_u32_le(0)
++    b.push_u32_le(if isa is .Intel { binfmt.CPU_TYPE_X86_64 } else { binfmt.CPU_TYPE_ARM64 })
++    b.push_u32_le(if isa is .Intel { 3 } else { 0 })
+     b.push_u32_le(binfmt.MH_EXECUTE)
+     b.push_u32_le(if imports.rpath == "" { 14 } else { 16 })
+     b.push_u32_le(0)
+     b.push_u32_le(0x200085) // PIE | TWOLEVEL | DYLDLINK | NOUNDEFS
+     b.push_u32_le(0)
+-    segment(mut b, "__PAGEZERO", 0, 0, 0, 0, 0)
+-    segment(mut b, "__TEXT", 0, m.got, 5, 3, 0)
+-    section(mut b, "__TEXT", "__stubs", stubs, 12 * count, 2, 0x80000408, 0, 12)
++    segment(mut b, "__PAGEZERO", 0, 0, 0, 0, 0, page)
++    segment(mut b, "__TEXT", 0, m.got, 5, 3, 0, page)
++    section(mut b, "__TEXT", "__stubs", stubs, stub_stride(isa) * count, if isa is .Intel { 1 } else { 2 }, 0x80000408, 0, stub_stride(isa).to_u32())
+     section(mut b, "__TEXT", "__rodata", rodata, m.main - rodata, 4, 0, 0, 0)
+     section(mut b, "__TEXT", "__text", m.main, m.got - m.main, 4, 0x80000400, 0, 0)
+-    segment(mut b, "__DATA_CONST", m.got, m.data - m.got, 3, 1, 0x10)
++    segment(mut b, "__DATA_CONST", m.got, m.data - m.got, 3, if isa is .Intel { 2 } else { 1 }, 0x10, page)
+     section(mut b, "__DATA_CONST", "__got", m.got, 8 * count, 3, 6, count.to_u32(), 0)
+-    segment(mut b, "__DATA", m.data, m.link - m.data, 3, 1, 0)
++    if isa is .Intel {
++        section(mut b, "__DATA_CONST", "__blood_refs", m.got + 8 * count, 8 * ((m.locals - 1) / 2), 3, 0, 0, 0)
++    }
++    segment(mut b, "__DATA", m.data, m.link - m.data, 3, 1, 0, page)
+     section(mut b, "__DATA", "__blood_tbl", m.data, m.link - m.data, 3, 0, 0, 0)
+-    segment(mut b, "__LINKEDIT", m.link, m.size - m.link, 1, 0, 0)
++    segment(mut b, "__LINKEDIT", m.link, m.size - m.link, 1, 0, 0, page)
+     link_command(mut b, 0x80000034, m.link, m.trie - m.link)
+     link_command(mut b, 0x80000033, m.trie, 32)
+     lc(mut b, 2, 24) // LC_SYMTAB
+@@ -161,8 +178,9 @@ priv fn mach_header(m: Mach, imports: Imports) -> std.bytes.Bytes fails { blood.
+     fixed(mut b, "/usr/lib/dyld", 20)
+     lc(mut b, 0x32, 24) // LC_BUILD_VERSION
+     b.push_u32_le(1)
+-    b.push_u32_le(0x000f0000)
+-    b.push_u32_le(0x000f0000)
++    let deployment: u32 = if isa is .Intel { 0x000e0000 } else { 0x000f0000 }
++    b.push_u32_le(deployment)
++    b.push_u32_le(deployment)
+     b.push_u32_le(0)
+     lc(mut b, 0x80000028, 24) // LC_MAIN
+     b.push_u64_le(m.main)
+@@ -187,9 +205,11 @@ fn require_macho_adrp(ok: bool) requires ok { () }
+ 
+ /// DYLD_CHAINED_PTR_64_OFFSET binds, one independent chain per Darwin VM
+ /// page. The stub's ADRP and scaled LDR use 4 KiB instruction pages instead.
+-priv fn chained_imports(mut b: std.bytes.Bytes, m: Mach, imports: Imports) {
++priv fn chained_imports(mut b: std.bytes.Bytes, m: Mach, imports: Imports, isa: MachIsa = .Arm64) fails { blood.dev.BackendFault } {
+     let count = imports.names.len()
+-    let pages = (m.data - m.got) / VM_PAGE
++    let page = vm_page(isa)
++    let pages = (m.data - m.got) / page
++    let total = count + (if isa is .Intel { (m.locals - 1) / 2 } else { 0u64 })
+     let a = m.link
+     let binds = bind_start(pages)
+     let pool = pool_start(pages, count)
+@@ -201,11 +221,11 @@ priv fn chained_imports(mut b: std.bytes.Bytes, m: Mach, imports: Imports) {
+     b.put_u32_le(a + 32, 5) // segment count
+     b.put_u32_le(a + 44, 24) // segment index 2
+     b.put_u32_le(a + 56, (22 + 2 * pages).to_u32())
+-    b.put_u16_le(a + 60, VM_PAGE.to_u16())
++    b.put_u16_le(a + 60, page.to_u16())
+     b.put_u16_le(a + 62, 6)
+     b.put_u64_le(a + 64, m.got)
+     b.put_u16_le(a + 76, pages.to_u16()) // page_start[] already zero
+-    let stubs = stub_start(imports)
++    let stubs = stub_start(imports, isa)
+     let off: u64 = 1
+     let code = compiler.a64_new()
+     for i in 0..count {
+@@ -216,14 +236,29 @@ priv fn chained_imports(mut b: std.bytes.Bytes, m: Mach, imports: Imports) {
+         b.copy_from_str(a + pool + off, name, 0, name.len())
+         off += name.len() + 1
+         let at = m.got + 8 * i
+-        let next: u64 = if i + 1 == count || (at + 8) % VM_PAGE == 0 { 0 } else { 2 }
++        let next: u64 = if i + 1 == total || (at + 8) % page == 0 { 0 } else { 2 }
+         b.put_u64_le(at, 0x8000000000000000 | (next << 51) | i)
+-        let pc = stubs + 12 * i
++        let pc = stubs + stub_stride(isa) * i
++        if isa is .Intel {
++            intel_put_stub(mut b, pc, at)?
++            continue
++        }
+         require_macho_adrp(compiler.adrp_at(mut code, .X16, pc, at))
+         compiler.ldr_x(mut code, .X16, .X16, (at & 4095).to_i32())
+         compiler.br(mut code, .X16)
+     }
+-    b.copy_from_slice(stubs, compiler.a64_code(code), 0, compiler.a64_len(code))
++    if isa is .Intel {
++        // DYLD_CHAINED_PTR_64_OFFSET: the 36-bit target is an image offset,
++        // not BASE_VM+offset. Adjacent entries are two 4-byte chain strides.
++        for i in count..total {
++            let at = m.got + i * 8
++            let next: u64 = if i + 1 == total || (at + 8) % page == 0 { 0 } else { 2 }
++            let entry = m.main + ENTRIES_AT + (i - count) * INTEL_ENTRY_BYTES
++            b.put_u64_le(at, (next << 51) | entry)
++        }
++    } else {
++        b.copy_from_slice(stubs, compiler.a64_code(code), 0, compiler.a64_len(code))
++    }
+ }
+ 
+ priv fn local_symbol(mut b: std.bytes.Bytes, at: u64, name: u64, value: u64) {
+@@ -268,8 +303,8 @@ priv fn symbols(mut b: std.bytes.Bytes, m: Mach, imports: Imports) {
+     }
+ }
+ 
+-priv fn symbol_at(m: Mach, sym: Symbol) -> u64 {
+-    m.symtab + 16 + 4 * (sym.entry - (m.main + ENTRIES_AT))
++priv fn symbol_at(m: Mach, sym: Symbol, isa: MachIsa = .Arm64) -> u64 {
++    m.symtab + 16 + 32 * ((sym.entry - (m.main + ENTRIES_AT)) / entry_stride(isa))
+ }
+ 
+ priv fn function_names(name: str) -> str { "$name\0${name}.entry\0" }
+diff --git a/compiler/dev_arm64/macho_tests.blood b/compiler/dev_arm64/macho_tests.blood
+index d8ec796..aa5368d 100644
+--- a/compiler/dev_arm64/macho_tests.blood
++++ b/compiler/dev_arm64/macho_tests.blood
+@@ -3,7 +3,7 @@ namespace blood.dev_arm64;
+ fn new_image(m: Mach, imports: Imports) -> std.bytes.Bytes fails { blood.dev.BackendFault } {
+     let b = mach_header(m, imports)?
+     b.resize(m.size, 0)
+-    chained_imports(mut b, m, imports)
++    chained_imports(mut b, m, imports)?
+     symbols(mut b, m, imports)
+     b
+ }
