@@ -1,0 +1,295 @@
+diff --git a/compiler/emit/dev/delta.blood b/compiler/emit/dev/delta.blood
+index 9da0126..2c6b180 100644
+--- a/compiler/emit/dev/delta.blood
++++ b/compiler/emit/dev/delta.blood
+@@ -133,8 +133,15 @@ priv fn dev_glue_fits(dir: DevDirectory, required: Vec<ParGlueRef>) -> bool {
+ 
+ /// Shared by the planner-facing cold entry and deltas. Verify inputs in the
+ /// order declared by the planner: these ordinals also select the body veneers.
+-priv fn dev_stage_units<V>(move changed_units: Vec<compiler.UnitInput>, graph: DevGraphStamps, dir: DevDirectory, existing: Map<str, V>, cold: bool) -> Option<(DevUnits, Map<blood.Hash, DevBody>)> fails { EmitFault } {
++priv fn dev_stage_units<V>(move changed_units: Vec<compiler.UnitInput>, graph: DevGraphStamps, dir: DevDirectory, existing: Map<str, V>, cold: bool, expected: Option<DevBackend> = .None) -> Option<(DevUnits, Map<blood.Hash, DevBody>)> fails { EmitFault } {
+     if changed_units.len() != graph.changes.len() || !dev_delta_fits(dir, graph) { return .None }
++    // ObjTarget.X86_64 alone cannot tell ELF from Mach-O. The planner's source target
++    // remains authoritative after moving and lowering each input. Reject a mixed batch
++    // before its symbols, ABI, or provider edges can enter a persistent directory.
++    let backend = if changed_units.len() > 0u64 { dev_program_backend(changed_units[0].target) } else { .None }
++    if changed_units.len() > 0u64 && (backend is .None || expected is .Some && backend != expected) { return .None }
++    for unit in changed_units { if dev_program_backend(unit.target) != backend { return .None } }
++    let is_macho = dev_macho_backend(backend)
+     let plan = DevUnits {}
+     plan.objects.reserve(changed_units.len())
+     let seen = Set.new<str>()
+@@ -154,7 +161,6 @@ priv fn dev_stage_units<V>(move changed_units: Vec<compiler.UnitInput>, graph: D
+             }
+         }
+         for i in 0..changed_units.len() {
+-            let is_macho = compiler.target_from_triple(changed_units[i].target) is .Some(.Aarch64MacOs)
+             let obj_sym = dev_obj_sym_of_raw(changed_units[i].self_sym.fn_sym.raw, is_macho)
+             if obj_sym != "" && graph.changes[i].owner != "" {
+                 dev_sym_owner_insert(mut sym_to_owner, obj_sym, graph.changes[i].owner)
+@@ -169,7 +175,6 @@ priv fn dev_stage_units<V>(move changed_units: Vec<compiler.UnitInput>, graph: D
+         let c = graph.changes[plan.objects.len()]
+         let now = graph.callees.lookup(c.id) ?? return .None
+         let leaf_owners: Vec<str> = if input.leaves.len() > 0 {
+-            let is_macho = compiler.target_from_triple(input.target) is .Some(.Aarch64MacOs)
+             [sym_to_owner.get(dev_obj_sym_of_raw(lf.sym, is_macho)) ?? "" for lf in input.leaves]
+         } else { [] }
+         let .Ok((obj, uses, inlined_syms)) = dev_lower_input(move input, c.owner, c.process, mut plan.pool, mut seen, leaf_owners)? else { return .None }
+@@ -196,12 +201,12 @@ priv fn dev_stage_units<V>(move changed_units: Vec<compiler.UnitInput>, graph: D
+                 }
+                 sym_to_id_ready = true
+             }
+-            dev_resolve_inlined_dep_hashes(inlined_syms, sym_to_id, obj.target is .Aarch64) ?? return .None
++            dev_resolve_inlined_dep_hashes(inlined_syms, sym_to_id, is_macho) ?? return .None
+         } else { [] }
+         staged.insert(c.id, DevBody { symbol, uses, owner: c.owner.clone(), stamp: now.stamp, signature: now.signature, inlined_deps })
+         plan.objects.push(obj)
+     }
+-    if plan.objects.len() > 0 && plan.objects[0].target is .Aarch64 {
++    if is_macho && plan.objects.len() > 0 {
+         dev_crossings(mut plan, existing, names, move Set.new<str>())
+     }
+     .Some((plan, staged))
+diff --git a/compiler/emit/dev/projection.blood b/compiler/emit/dev/projection.blood
+index 1975ce0..4a81f5f 100644
+--- a/compiler/emit/dev/projection.blood
++++ b/compiler/emit/dev/projection.blood
+@@ -680,7 +680,7 @@ priv fn dev_partition_core(check: DevClosure, ctx: DirectWorkerCtx, mut inp: Dir
+         }
+     }
+     let resolved_deps: Vec<Option<Vec<str>>> = if any_inlined {
+-        let is_macho = compiler.target_from_triple(ctx.target) is .Some(.Aarch64MacOs)
++        let is_macho = dev_macho_backend(dev_program_backend(ctx.target))
+         let meta: Vec<(blood.Hash, str, Vec<str>)> = [(item.0, item.1.symbols[0].name.clone(), item.3.clone()) for item in lowered]
+         dev_resolve_partition_deps(meta, is_macho)
+     } else { [] }
+@@ -718,7 +718,7 @@ priv fn dev_partition_core(check: DevClosure, ctx: DirectWorkerCtx, mut inp: Dir
+         let obj = by_name.remove(name) ?? fail EmitFault.BodyGap { item: name.clone(), reason: "missing object" }
+         plan.objects.push(obj)
+     }
+-    if compiler.target_from_triple(ctx.target) is .Some(.Aarch64MacOs) {
++    if dev_macho_backend(dev_program_backend(ctx.target)) {
+         // A new direct edge may target any existing provider definition,
+         // even one reached only through other provider code on the cold link.
+         // Reserve both directions of the cut from the actual partition.
+@@ -838,7 +838,8 @@ priv fn dev_finish_provider_with(target: DevProviderTarget, move checked: DevClo
+         }
+     }
+     let bridges = dev_solve_bridges(target.ctx)?
+-    let raw_root = dev_provider_cache_dir(x64, inp.objs_dir, inp.host_cache, inp.host_cache_access)
++    let intel_macho = dev_program_backend(target.ctx.target) is .Some(.MacX64)
++    let raw_root = dev_provider_cache_dir(x64, inp.objs_dir, inp.host_cache, inp.host_cache_access, intel_macho)
+     let root = if x64 { blood.dev_x64.cache_root(raw_root)? } else { raw_root }
+     let exports = Set.new<str>()
+     if x64 {
+@@ -865,9 +866,11 @@ priv fn dev_project_checked(bundle: DevBundleSummary, move checked: DevClosure,
+ 
+ priv fn dev_project_checked_with(bundle: DevBundleSummary, move checked: DevClosure, move inp: DirectEmitInput, move sources: Map<blood.link.UnitId, compiler.UnitSource>, move job: DevProjectJob, mut dir: DevDirectory, layer1: Option<(ResolvedLayer1, Layer1Index)>) -> DevProjection needs { std.os.Libc } fails { EmitFault, blood.dev.Fallback } {
+     let DevProjectJob { publish, start, planned, verified } = move job
+-    let x64 = compiler.target_from_triple(bundle.target) is .Some(.X86_64Linux)
+-    let backend = if x64 { "x64" } else { "arm64" }
++    let kind = dev_program_backend(bundle.target) ?? fail blood.dev.Fallback { reason: "unsupported direct projection target" }
++    let x64 = kind is .X64
++    let backend = dev_backend_label(kind)
+     let ctx = emit_direct_worker_ctx_take(mut inp.table)?
++    if ctx.target != bundle.target { fail blood.dev.Fallback { reason: "direct projection target mismatch" } }
+     let selection: Option<Map<blood.Hash, (compiler.UnitInput, bool)>> = match move publish {
+         .SelectionClosed => .None
+         .Selection(inputs) => .Some(inputs)
+@@ -989,7 +992,9 @@ priv fn dev_prepare_selection_with(mut cs: blood.query.QuerySession, mut selecti
+         }
+     }
+     if prog.target != c.target || !(prog.rt_mode is .Program) { fail blood.dev.Fallback { reason: "not a program" } }
++    if dev_program_backend(prog.target) != .Some(c.backend) { fail blood.dev.Fallback { reason: "direct target/backend mismatch" } }
+     if c.backend is .X64 { prog.rt_mode = .Resident }
++    // Both Darwin targets keep the closed program's real entry, runtime, std and helpers.
+     let check = dev_closure_labels_with(prog, layer1)?
+     let n_rows = selection.rows.len()
+     if dir.bodies.len() < n_rows { dir.bodies.reserve(n_rows - dir.bodies.len()) }
+@@ -1003,7 +1008,7 @@ priv fn dev_prepare_selection_with(mut cs: blood.query.QuerySession, mut selecti
+     }
+     if dir.bodies.len() != selection.rows.len() { fail EmitFault.BodyGap { item: "query", reason: "duplicate unit" } }
+     let roots = dev_roots(prog)?
+-    let backend = if c.backend is .X64 { "x64" } else { "arm64" }
++    let backend = dev_backend_label(c.backend)
+     let planned = std.rt.monotonic_ns()
+     dev_stats("backend=$backend phase=verify units=${prog.units.len()} plan_ns=${planned - start}")
+     let checked = dev_checked_closure(prog, move check)?
+diff --git a/compiler/emit/dev/publication.blood b/compiler/emit/dev/publication.blood
+index 957f69a..36e989e 100644
+--- a/compiler/emit/dev/publication.blood
++++ b/compiler/emit/dev/publication.blood
+@@ -17,7 +17,7 @@ pub fn dev_cold(move plan: DevPlan, path: str, move request: DevCold, planner_st
+         .Units { inputs, graph } => {
+             if inputs.len() == 0 || source.edges.len() != 0 { return .None }
+             let dir = DevDirectory { provider: graph.provider_stamp }
+-            let (staged, bodies) = dev_stage_units(move inputs, graph, dir, Map.new<str, ()>(), true)? ?? return .None
++            let (staged, bodies) = dev_stage_units(move inputs, graph, dir, Map.new<str, ()>(), true, .Some(.Arm64))? ?? return .None
+             dir.bodies = bodies
+             source.edges = staged.edges
+             let glue = dev_render_glue(mut source.helpers, move staged.pool, source.rt.target, request.emitter)?
+@@ -35,7 +35,7 @@ pub fn dev_cold(move plan: DevPlan, path: str, move request: DevCold, planner_st
+ /// A false answer asks the planner for a cold image; invalid BIR is an error.
+ pub fn dev_project_delta(move changed_units: Vec<compiler.UnitInput>, graph: DevGraphStamps, mut dir: DevDirectory, mut image: blood.dev_arm64.Image) -> bool needs { std.os.Libc } fails { EmitFault } {
+     if changed_units.len() == 0 { return graph.changes.len() == 0 && dev_delta_fits(dir, graph) }
+-    let (plan, staged) = dev_stage_units(move changed_units, graph, dir, image.functions, false)? ?? return false
++    let (plan, staged) = dev_stage_units(move changed_units, graph, dir, image.functions, false, .Some(.Arm64))? ?? return false
+     if !dev_glue_fits(dir, emit_glue_refs(plan.pool.defs.values_view())) { return false }
+     let _ = blood.dev_arm64.patch_objects(mut image, plan.objects) ?? return false
+     for id in staged.keys_view() {
+@@ -43,3 +43,46 @@ pub fn dev_project_delta(move changed_units: Vec<compiler.UnitInput>, graph: Dev
+     }
+     true
+ }
++
++
++/// Private Program-only K2 handoff. The exact resolved tool+runtime pin is captured between
++/// provisioning and publication; the K2 caller owns the stream lock, receipt and output install.
++/// No public backend selection, Linux Resident/Layer-1, or arm64 image variant is used here.
++struct DevIntelCold {
++    index: DevIntelIndex<DevDirectory>
++    pin: DevIntelPin
++    apple_objc: bool
++}
++
++priv fn dev_intel_program_cold(mut cs: blood.query.QuerySession, mut selection: DevSelection, path: str, move package: DevPackage, cc: CcIdentity, host_cache: Option<str>, host_cache_access: HostCacheAccess, start: u64) -> DevIntelCold needs { std.os.Libc, std.sys.Fs } fails { EmitFault, blood.dev.Fallback } {
++    let c = selection.contract.clone()
++    if !(c.backend is .MacX64) || !(dev_program_backend(c.target) is .Some(.MacX64)) || path == "" {
++        fail blood.dev.Fallback { reason: "not an Intel Darwin program output" }
++    }
++    if !package.proved { fail blood.dev.Fallback { reason: "unprovable package link inputs" } }
++    let dir = DevDirectory { provider: c.provider }
++    let (_, projection) = dev_select_projection_layer1(mut cs, mut selection, cc, mut dir, start, host_cache, host_cache_access, .None)?
++    // These objects are sourced only from the verified, target-checked selection above;
++    // do not accept arbitrary preprojected ELF units just because ObjTarget is X86_64.
++    if projection.objects.len() == 0u64 { fail blood.dev.Fallback { reason: "empty Intel Darwin direct partition" } }
++    for obj in projection.objects {
++        if !(obj.target is .X86_64) || obj.symbols.len() == 0u64 || !obj.symbols[0].name.starts_with("_") { fail blood.dev.Fallback { reason: "wrong Intel Darwin direct unit" } }
++    }
++    let request = move projection.request
++    if request.source.rt.target != c.target || !(request.source.rt.mode is .Program) { fail blood.dev.Fallback { reason: "not an Intel Darwin Program provider" } }
++    dev_attach(mut request, move package)
++    let apple_objc = request.source.rt.apple_objc
++    let (image, pin) = try {
++        let provider = blood.dev_arm64.provision(request.cache, move request.source, request.clang, request.toolchain, request.workers, request.native_pin)?
++        let pin = dev_intel_pin(provider.dir, request.clang) ?? fail blood.dev.Fallback { reason: "cannot pin Intel Darwin provider before publication" }
++        let image = blood.dev_arm64.publish_intel_objects(projection.objects, provider, path)?
++        (move image, move pin)
++    } catch {
++        blood.dev.BackendFault.InvalidIr(text) => fail blood.dev.Fallback { reason: "invalid IR: $text" }
++        blood.dev.BackendFault.Io(text) => fail blood.dev.Fallback { reason: "I/O: $text" }
++        blood.dev.BackendFault.Unsupported(text) => fail blood.dev.Fallback { reason: "unsupported: $text" }
++        blood.dev.BackendFault.LayoutOverflow(text) => fail blood.dev.Fallback { reason: "layout overflow: $text" }
++        e => fail e
++    }
++    DevIntelCold { index: DevIntelIndex { image, version: DevVersion { planner_stamp: c.fence }, state: dir }, pin, apple_objc }
++}
+diff --git a/compiler/emit/dev/x64.blood b/compiler/emit/dev/x64.blood
+index 61aba3e..da0138d 100644
+--- a/compiler/emit/dev/x64.blood
++++ b/compiler/emit/dev/x64.blood
+@@ -2293,7 +2293,7 @@ priv fn x64_provision(move req: DevCold, entries: Map<str, blood.dev.Entry>, glu
+ 
+ priv fn x64_project_delta(move inputs: Vec<compiler.UnitInput>, graph: DevGraphStamps, mut dir: DevDirectory, mut entries: Map<str, blood.dev.Entry>, mut image: blood.dev_x64.Image) -> bool needs { std.os.Libc } fails { EmitFault } {
+     if inputs.len() == 0 { return graph.changes.len() == 0 && dev_delta_fits(dir, graph) }
+-    let (plan, staged) = dev_stage_units(move inputs, graph, dir, entries, false)? ?? return dev_patch_miss("incompatible delta")
++    let (plan, staged) = dev_stage_units(move inputs, graph, dir, entries, false, .Some(.X64))? ?? return dev_patch_miss("incompatible delta")
+     for gd in plan.pool.defs.values_view() {
+         let raw = blood.codec.pack(gd)
+         if dir.glue.get_cloned(gd.sym) != .Some(emit_glue_def_key(raw.view_of())) { return dev_patch_miss("new glue") }
+diff --git a/compiler/emit/dev_incremental_tests.blood b/compiler/emit/dev_incremental_tests.blood
+index 49d62b0..d51989f 100644
+--- a/compiler/emit/dev_incremental_tests.blood
++++ b/compiler/emit/dev_incremental_tests.blood
+@@ -2773,6 +2773,7 @@ test "dev_lower_input and dev_stage_units inline leaves, record deps, and fail c
+     let cases: Vec<(str, compiler.RtMode, bool)> = [
+         ("x86_64-unknown-linux-gnu", .Resident, false),
+         ("aarch64-apple-darwin", .Program, true),
++        ("x86_64-apple-darwin", .Program, true),
+     ]
+     for tc in cases {
+         let (triple, rt_mode, is_macho) = tc
+@@ -2866,6 +2867,15 @@ test "dev_lower_input and dev_stage_units inline leaves, record deps, and fail c
+         g_dup.callees.insert(add_id, DevCalleeStamp { signature: sig, stamp: di_hash(51) })
+         g_dup.callees.insert(di_hash(12), DevCalleeStamp { signature: sig, stamp: di_hash(52) })
+         assert dev_stage_units([add_uin.clone(), add_uin.clone()], g_dup, dir_cold, Map.new<str, ()>(), true)? is .None
++        if dev_program_backend(triple) is .Some(.MacX64) {
++            let wrong = add_uin.clone()
++            wrong.target = "x86_64-unknown-linux-gnu"
++            wrong.rt_mode = .Resident
++            assert dev_stage_units([caller_off.clone(), wrong.clone()], g_cold, dir_cold, Map.new<str, ()>(), true, .Some(.MacX64))? is .None
++            assert dev_stage_units([wrong], g_add, dir_cold, Map.new<str, ()>(), true, .Some(.MacX64))? is .None
++            let .Some((darwin, _)) = dev_stage_units([caller_off.clone(), add_uin.clone()], g_cold, dir_cold, Map.new<str, ()>(), true, .Some(.MacX64))? else { return assert false }
++            assert darwin.edges.len() >= 2u64 && darwin.objects.len() == 2u64
++        }
+         let .Some((_, staged_cold)) = dev_stage_units([caller_off, add_uin], g_cold, dir_cold, Map.new<str, ()>(), true)? else { return assert false }
+         let staged_caller = staged_cold.get(caller_id)?
+         let staged_add = staged_cold.get(add_id)?
+diff --git a/compiler/emit/native/dev.blood b/compiler/emit/native/dev.blood
+index 081b143..e5399e7 100644
+--- a/compiler/emit/native/dev.blood
++++ b/compiler/emit/native/dev.blood
+@@ -4,7 +4,26 @@
+ namespace blood.emit;
+ 
+ @derive(Eq, bind.Pack, Copy)
+-pub enum DevBackend { Arm64, Llvm, X64 }
++pub enum DevBackend { Arm64, Llvm, X64, MacX64 }
++
++/// The parsed spelling `x64` stays `.X64` until host/target/product eligibility is proven.
++/// Never infer an object format or runtime ABI from just the instruction set.
++priv fn dev_program_backend(triple: str) -> Option<DevBackend> {
++    match compiler.target_from_triple(triple) {
++        .Some(.Aarch64MacOs) => .Some(.Arm64)
++        .Some(.X86_64MacOs) => .Some(.MacX64)
++        .Some(.X86_64Linux) => .Some(.X64)
++        _ => .None
++    }
++}
++
++priv fn dev_macho_backend(backend: Option<DevBackend>) -> bool {
++    backend is .Some(.Arm64) || backend is .Some(.MacX64)
++}
++
++priv fn dev_backend_label(backend: DevBackend) -> str {
++    match backend { .Arm64 => "arm64", .Llvm => "llvm", .X64 => "x64", .MacX64 => "macos-x64" }
++}
+ 
+ /// Parse a `BLOOD_DEV_BACKEND` spelling. An empty value, `llvm` and `native` select LLVM;
+ /// anything else is a typo that names no backend, so the caller reports it (V1 warns and falls
+diff --git a/compiler/emit/native_dev_tests.blood b/compiler/emit/native_dev_tests.blood
+index f10e445..68653eb 100644
+--- a/compiler/emit/native_dev_tests.blood
++++ b/compiler/emit/native_dev_tests.blood
+@@ -850,3 +850,31 @@ test "arm64: inline-never unit callee and unit-cmp caller stay direct while clmu
+         assert reason.contains("clmul")
+     }
+ }
++
++test "Intel Darwin cold projection verifies Program input and refuses the Linux Resident provider" {
++    // Use the actual verified/inline projection entry, not the raw architecture encoder.
++    let (caller, _, add_sym) = il_t_add_unit("x86_64-apple-macosx14.0", .Program, .Off)?
++    let pool = GluePool {}
++    let seen = Set.new<str>()
++    let .Ok((img, _, inlined)) = dev_lower_input(caller.clone(), "t.caller", false, mut pool, mut seen)? else { return assert false }
++    assert img.target is .X86_64 && img.symbols[0].name.starts_with("_")
++    assert inlined == [add_sym]
++    let bytes = compiler.macho64_object_bytes(img)?
++    let .Some(file) = binfmt.parse_macho64(bytes.view_of()) else { return assert false }
++    assert file.header.filetype == binfmt.MH_OBJECT && file.header.cputype == binfmt.CPU_TYPE_X86_64
++    caller.rt_mode = .Resident
++    let .Err(gap) = dev_lower_input(move caller, "t.caller", false, mut pool, mut seen)? else { return assert false }
++    assert gap.reason == "incompatible development target"
++}
++
++
++test "Intel Darwin backend is an internal typed target not a public request spelling or Linux provider" {
++    assert dev_backend_of("x64") == .Some(.X64)
++    assert dev_backend_of("macos-x64") is .None
++    assert dev_program_backend("x86_64-apple-macosx14.0") == .Some(.MacX64)
++    assert dev_program_backend("x86_64-unknown-linux-gnu") == .Some(.X64)
++    assert dev_macho_backend(dev_program_backend("x86_64-apple-darwin"))
++    assert !dev_macho_backend(dev_program_backend("x86_64-unknown-linux-gnu"))
++    assert dev_backend_label(.MacX64) == "macos-x64"
++    assert dev_obj_sym_of_raw("__user", true) == "___user"
++}

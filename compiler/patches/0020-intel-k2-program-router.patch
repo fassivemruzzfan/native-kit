@@ -1,0 +1,651 @@
+diff --git a/compiler/dev_arm64/intel_receipt.blood b/compiler/dev_arm64/intel_receipt.blood
+--- a/compiler/dev_arm64/intel_receipt.blood
++++ b/compiler/dev_arm64/intel_receipt.blood
+@@ -10,3 +10,28 @@
+     img.inner.inode != 0 && img.inner.mach.size > 0 && !img.inner.path.is_empty()
+         && normalize_worker_rpath(img.inner.imports.rpath) == .Some(img.inner.imports.rpath.clone())
+ }
++
++pub fn IntelMachImage.modified(img: IntelMachImage) -> i64 { img.inner.modified }
++
++/// Only symbol membership crosses into the planner. Never hand the ARM JIT
++/// the unwrapped image or let a planner alter entry slots / allocation state.
++pub fn IntelMachImage.function_names(img: IntelMachImage) -> Map<str, ()> {
++    let names = Map.with_capacity<str, ()>(img.inner.functions.len())
++    for name in img.inner.functions.keys_view() { names.insert_str_view(name, ()) }
++    names
++}
++
++pub fn IntelMachImage.stats(img: IntelMachImage) -> BackendStats { img.inner.stats }
++
++/// Verify the very same bytes whose digest K2 will pin. In addition to the dylib's
++/// CPU, deployment, install name, exports and signature, require all imports that
++/// this particular Program resolves against its runtime (rather than libSystem).
++pub fn IntelMachImage.verifies_provider(img: IntelMachImage, bytes: [u8], exports: Vec<str>) -> bool {
++    if !img.receipt_ready() || (try verify_provider(bytes,exports,.X86_64MacOs)).is_err() { return false }
++    let names = Set.with_capacity<str>(exports.len())
++    for name in exports { let _ = names.insert_str_view(name) }
++    for imp in img.inner.imports.names {
++        if imp.provider is .Runtime && !names.contains_str(imp.name) { return false }
++    }
++    true
++}
+diff --git a/compiler/drive/build/product/install.blood b/compiler/drive/build/product/install.blood
+--- a/compiler/drive/build/product/install.blood
++++ b/compiler/drive/build/product/install.blood
+@@ -276,7 +276,7 @@
+     if published.dynamic_layer1 { return false }
+     match published.image {
+         .X64(ximg) => ximg.provider != blood.dev_x64.standalone_provider()
+-        .Arm64(_) => true
++        .Arm64(_) | .MacX64(_) => true
+     }
+ }
+ 
+@@ -312,10 +312,10 @@
+     blood_core.digest("b2.drive.artifact-dev-x64-recipe.v2", bytes)
+ }
+ 
+-priv fn build_product_expected_dev_provider_dir(x64: bool, dir: str, frozen: bool) -> str needs { std.os.Libc } {
++priv fn build_product_expected_dev_provider_dir(x64: bool, dir: str, frozen: bool, intel_macho: bool = false) -> str needs { std.os.Libc } {
+     let host_cache = qv2_host_obj_cache_dir(frozen, false)
+     let access = qv2_host_cache_access(frozen)
+-    blood.emit.dev_provider_cache_dir(x64, dir, host_cache, access)
++    blood.emit.dev_provider_cache_dir(x64, dir, host_cache, access, intel_macho)
+ }
+ 
+ fn build_product_dev_provider_matches(saved_dir: str, want_raw: str, x64: bool) -> bool needs { std.os.Libc } {
+@@ -350,8 +350,18 @@
+     }
+     let after_tool = blood.emit.dev_capture_provider_tool(x64, cc_path, target) ?? return .None
+     if after_tool != provider_tool { return .None }
+-    let provider_dir = build_product_expected_dev_provider_dir(x64, dir, frozen)
++    let provider_dir = build_product_expected_dev_provider_dir(x64, dir, frozen, compiler.target_from_triple(target) is .Some(.X86_64MacOs))
+     .Some(DevNativePreProof { recipe, native: native.input_digest, cc_path, provider_dir, provider_tool, provider_cc })
++}
++
++/// Both Darwin writers use an absolute rpath to their own immutable provider generation.
++priv fn build_product_stamp_darwin_dev(rpath: str, published: blood.emit.DevPublished, mut disk: blood.drive_core.Disk) -> Option<(str, blood.emit.OutputFileStamp)> needs { std.os.Libc } {
++    if (try blood.dev_x64.check_private_dir(rpath)) is .Err { return .None }
++    let resolved = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(rpath)).ok() } ?? return .None
++    let dylib = "$rpath/${blood.dev_arm64.DEV_DYLIB}"
++    let want = published.companions.lookup(dylib.clone()) ?? return .None
++    let stamp = build_stamp_private_companion(dylib, want, mut disk) ?? return .None
++    .Some((resolved, stamp))
+ }
+ 
+ /// Install a `BuildInstalled` receipt after a successful direct native `qv2_image` publish so an
+@@ -365,6 +375,8 @@
+ /// - for non-standalone builds, pre- and post-build native proofs agree digest-for-digest.
+ fn build_product_install_dev_image(mut product: BuildProduct, root: V2Root, published: blood.emit.DevPublished, pre_proof: Option<DevNativePreProof>, dir: str, out: str, target: str, mut disk: blood.drive_core.Disk) needs { std.os.Libc } {
+     if product.slot is .None || product.key is .None || root.path == "" { return }
++    let intel_target = compiler.target_from_triple(target) is .Some(.X86_64MacOs)
++    if intel_target != (published.image is .MacX64) { return }
+     let .Some(want_primary) = published.primary_digest else { return }
+     let .Some(primary) = blood.emit.stamp_output_file(out, mut disk) else { return }
+     if !primary.digest.eq(want_primary) { return }
+@@ -464,13 +476,15 @@
+             }
+         }
+         .Arm64(aimg) => {
+-            if (try blood.dev_x64.check_private_dir(aimg.imports.rpath)) is .Err { return }
+-            let .Some(resolved_rpath) = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(aimg.imports.rpath)).ok() } else { return }
+-            dev_private_dir = resolved_rpath
+-            let dy_path = "${aimg.imports.rpath}/${blood.dev_arm64.DEV_DYLIB}"
+-            let .Some(want_dy) = published.companions.lookup(dy_path.clone()) else { return }
+-            let .Some(dy_stamp) = build_stamp_private_companion(dy_path, want_dy, mut disk) else { return }
+-            companions.push(dy_stamp)
++            let (rpath, stamp) = build_product_stamp_darwin_dev(aimg.imports.rpath, published, mut disk) ?? return
++            dev_private_dir = rpath
++            companions.push(stamp)
++        }
++        .MacX64(img) => {
++            if published.dynamic_layer1 || published.companions.len() != 1 || !img.receipt_ready() { return }
++            let (rpath, stamp) = build_product_stamp_darwin_dev(img.provider_dir(), published, mut disk) ?? return
++            dev_private_dir = rpath
++            companions.push(stamp)
+         }
+     }
+     let absent: Vec<str> = ["${out}.state-abi.json"]
+diff --git a/compiler/drive/build/product/verify.blood b/compiler/drive/build/product/verify.blood
+--- a/compiler/drive/build/product/verify.blood
++++ b/compiler/drive/build/product/verify.blood
+@@ -307,7 +307,7 @@
+     let is_dev_x64 = saved.dev_private_dir != "" && compiler.target_from_triple(target) is .Some(.X86_64Linux)
+     if saved.dev_private_dir != "" {
+         if !dev || symbols || strip_blame || sanitizer.is_enabled() || opt_enabled { return .Err("dev provider dir") }
+-        let want_raw = build_product_expected_dev_provider_dir(is_dev_x64, dir, inv.frozen)
++        let want_raw = build_product_expected_dev_provider_dir(is_dev_x64, dir, inv.frozen, compiler.target_from_triple(target) is .Some(.X86_64MacOs))
+         if !build_product_dev_provider_matches(saved.dev_private_dir, want_raw, is_dev_x64) {
+             return .Err("dev provider dir")
+         }
+diff --git a/compiler/drive/test_run/exec/batch.blood b/compiler/drive/test_run/exec/batch.blood
+--- a/compiler/drive/test_run/exec/batch.blood
++++ b/compiler/drive/test_run/exec/batch.blood
+@@ -34,6 +34,7 @@
+ fn k2_same_native_group(a: K2Exec, b: K2Exec) -> bool {
+     match a {
+         .Image(.X64(ia), _, _) => match b { .Image(.X64(ib), _, _) => k2_same_x64_image(ia, ib), _ => false }
++        .Image(.MacX64(_), _, _) => false // A Program is not a selected-test cohort.
+         .Image(.Arm64(ia), _, _) => match b { .Image(.Arm64(ib), _, _) => ia.path == ib.path, _ => false }
+         .Binary(ba, _) => match b { .Binary(bb, _) => ba == bb, _ => false }
+         .Bundle(_, _, _) => false
+@@ -449,6 +450,7 @@
+     }
+     match exec {
+         .Image(dev_img, _, _) => match dev_img {
++            .MacX64(_) => false
+             .X64(_) => k2_cohort_lane(t, .Assemble(.X64), policy) is .Some(.Direct(.X64))
+                 && std.os.linux() && blood.drive_core.env_text("BLOOD_DEV_JIT") != "0"
+             // On macOS, batch both cacheable ARM64 cohorts (via the resident MAP_JIT worker in
+@@ -517,6 +519,7 @@
+ fn k2_native_batch_program(rep_exec: K2Exec, cwd: str) -> str {
+     match rep_exec {
+         .Image(.X64(img), _, _) => "cohort:${img.provider.hex()}"
++        .Image(.MacX64(_), _, _) => "" // Explicit refusal; never exec a mutable Program path.
+         .Image(.Arm64(a), _, _) => blood.runner.abs_against(a.path, cwd)
+         .Binary(bin, _) => blood.runner.abs_against(bin, cwd)
+         .Bundle(_, _, _) => ""
+diff --git a/compiler/emit/dev/contract.blood b/compiler/emit/dev/contract.blood
+--- a/compiler/emit/dev/contract.blood
++++ b/compiler/emit/dev/contract.blood
+@@ -193,7 +193,12 @@
+ }
+ 
+ @derive(bind.Pack)
+-pub enum DevImage { X64(blood.dev_x64.Image), Arm64(blood.dev_arm64.Image) }
++pub enum DevImage {
++    // Preserve the original packed variant ordinals. These are different ABIs, not just CPUs.
++    X64(blood.dev_x64.Image)
++    Arm64(blood.dev_arm64.Image)
++    MacX64(blood.dev_arm64.IntelMachImage)
++}
+ 
+ priv struct DevSnapshot {
+     priv cc: CcIdentity
+diff --git a/compiler/emit/dev/index.blood b/compiler/emit/dev/index.blood
+--- a/compiler/emit/dev/index.blood
++++ b/compiler/emit/dev/index.blood
+@@ -442,11 +442,12 @@
+ /// record whose immutable `DevMember.symbol` stays non-empty (matching `selection_diff_with` and
+ /// `dev_delta_fits`).
+ priv fn dev_hot_record(mut out: Vec<u8>, idx: DevSnapshot, id: blood.Hash, body: DevBody, fresh: bool) -> bool {
+-    if !fresh && body.symbol == "" { return false }
++    if idx.image is .MacX64 || (!fresh && body.symbol == "") { return false }
+     if fresh { dev_pack_member(id, body, mut out) }
+     dev_push_hash(mut out, body.stamp)
+     if body.symbol == "" { return true }
+     match idx.image {
++        .MacX64(_) => return false
+         .X64(image) => {
+             let entry = idx.entries.lookup(body.symbol) ?? return false
+             if entry.id != id || entry.abi != body.signature || entry.slot.to_u64() >= image.bodies.len() { return false }
+@@ -462,6 +463,7 @@
+ }
+ 
+ priv fn dev_hot_decode(mut hot: DevHot, move shell: DevShell) -> Option<DevSnapshot> {
++    if shell.image is .MacX64 { return .None }
+     let bytes = hot.bytes.view_of()
+     let count = hot.seal.direct
+     if count > hot.seal.rows || hot.seal.rows > bytes.len / 32 { return .None }
+@@ -511,6 +513,7 @@
+     }
+     if shell.dynamic is .Some && (shell.standalone_entry is .Some || shell.layer1 is .None) { return .None }
+     let image = match move shell.image {
++        .MacX64(_) => return .None
+         .X64(img) => {
+             if shell.standalone_entry is .None && shell.standalone_consts.len() != 0u64 { return .None }
+             let no_cc = shell.standalone_entry is .Some || shell.dynamic is .Some
+@@ -570,7 +573,7 @@
+ }
+ 
+ priv fn dev_hot_seal(stream: DevStream, idx: DevSnapshot, move seal: DevSeal, bytes: [u8]) -> bool needs { std.os.Libc } {
+-    if stream.intel_macho { return false }
++    if stream.intel_macho || idx.image is .MacX64 { return false }
+     let base = "${stream.base}.k2"
+     if !dev_hot_current(base, seal) { return false }
+     if idx.image is .Arm64(img) {
+@@ -642,7 +645,7 @@
+ /// before the final receipt rename, the receipt carries `pinned`.
+ priv fn dev_hot_create_with(stream: Option<DevStream>, idx: DevSnapshot, clang: str, move pinned: Option<DevProviderTool>) -> bool needs { std.os.Libc } {
+     let .Some(st) = stream else { return false }
+-    if st.intel_macho { return false }
++    if st.intel_macho || idx.image is .MacX64 { return false }
+     let base = "${st.base}.k2"
+     let standalone = idx.standalone_entry is .Some
+     let dynamic = idx.dynamic is .Some
+@@ -664,6 +667,7 @@
+         (tool, generation, x64_tools)
+     }
+     let (provider, image) = match idx.image {
++        .MacX64(_) => return false
+         .X64(img) => {
+             let p = if no_cc { tool.clone() } else { "${img.root}/${img.provider.hex()}.so" }
+             (p, DevImage.X64(blood.dev_x64.Image { root: img.root.clone(), provider: img.provider, bodies: [], roots: img.roots.clone() }))
+@@ -758,7 +762,7 @@
+ /// still the one we decoded. Never follow or modify a linked file. An
+ /// interrupted write can only invalidate the old seal, never create a hit.
+ priv fn dev_hot_patch(stream: DevStream, idx: DevSnapshot, move hot: DevHot, changes: Vec<DevChange>) -> Option<u64> needs { std.os.Libc } {
+-    if stream.intel_macho { return .None }
++    if stream.intel_macho || idx.image is .MacX64 { return .None }
+     if changes.len() == 0 { return .Some(0) }
+     if !dev_hot_deps_fit(hot, idx.directory, changes) { return .None }
+     let path = "${stream.base}.k2.hot"
+diff --git a/compiler/emit/dev/intel_index.blood b/compiler/emit/dev/intel_index.blood
+--- a/compiler/emit/dev/intel_index.blood
++++ b/compiler/emit/dev/intel_index.blood
+@@ -47,14 +47,18 @@
+ }
+ 
+ pub fn dev_intel_pin(provider_dir: str, tool: str) -> Option<DevIntelPin> needs { std.os.Libc } {
+-    let (real, generation) = dev_path_generation(tool) ?? return .None
++    // Resolve the same executable that the provider probe will use, including
++    // PATH lookup and the selected Xcode driver behind /usr/bin/clang.
++    let real = dev_tool_file(tool) ?? return .None
++    let generation = dev_generation(real) ?? return .None
+     let provider = "$provider_dir/${blood.dev_arm64.DEV_DYLIB}"
+     let runtime = dev_generation(provider) ?? return .None
+     .Some(DevIntelPin { selector: tool.clone(), tool: real, tool_generation: generation, provider, runtime })
+ }
+ 
+ priv fn dev_intel_pin_current(p: DevIntelPin) -> bool needs { std.os.Libc } {
+-    dev_path_generation(p.selector) == .Some((p.tool.clone(),p.tool_generation)) && dev_generation(p.provider) == .Some(p.runtime)
++    dev_tool_file(p.selector) == .Some(p.tool.clone()) && dev_generation(p.tool) == .Some(p.tool_generation)
++        && dev_generation(p.provider) == .Some(p.runtime)
+ }
+ 
+ @derive(bind.Pack)
+diff --git a/compiler/emit/dev/intel_index_tests.blood b/compiler/emit/dev/intel_index_tests.blood
+--- a/compiler/emit/dev/intel_index_tests.blood
++++ b/compiler/emit/dev/intel_index_tests.blood
+@@ -28,11 +28,19 @@
+         // Generation-only fixture files, never dlopened or executed.
+         std.os.replace_file(lib,b"provider",.RenameOnly)?
+         std.os.replace_file(tool,b"compiler",.RenameOnly)?
++        let tool_fd = std.sys.Fs.open(tool,.Read)?
++        defer std.sys.close_quiet(move tool_fd)
++        std.os.fchmod(tool_fd.borrow().raw_fd(),0o700u32)?
+         let pin = dev_intel_pin(dir,tool) ?? return assert false
+         let path = "$dir/out"
+         let obj = compiler.ObjImage { target: .X86_64, text: [0x31u8,0xc0,0xc3], rodata: [], relocs: [],
+             symbols: [compiler.ObjSymDef { name: "_body", kind: .Global, section: .Text, at: 0 }] }
+         let image = blood.dev_arm64.publish_intel_objects([obj.clone()],blood.dev_arm64.Provisioned { dir: dir.clone(), exports: ["blood_dev_run"] },path)?
++        let tagged = DevImage.MacX64(image.clone())
++        let encoded = blood.codec.pack(tagged)
++        let restored = blood.codec.unpack_bytes<DevImage>(encoded.view_of())?
++        assert restored is .MacX64(im) && im.path() == path && im.inode() == image.inode()
++        assert !(restored is .X64) && !(restored is .Arm64)
+         let stream = DevStream { base: "$dir/stream", testing: false, path: path.clone(), request: blood.digest("test",b"Intel"), intel_macho: true }
+         let lock = dev_lock(stream)?
+         defer std.sys.close_quiet(move lock)
+diff --git a/compiler/emit/dev/intel_program_darwin_tests.blood b/compiler/emit/dev/intel_program_darwin_tests.blood
+new file mode 100644
+--- /dev/null
++++ b/compiler/emit/dev/intel_program_darwin_tests.blood
+@@ -0,0 +1,76 @@
++namespace blood.emit;
++
++/// Hardware-gated private acceptance for the complete compiler selection. Deliberately calls
++/// below public eligibility: a broken port cannot pass by selecting LLVM or by running an ARM
++/// image. The test validates the real codesign envelope, executes both cold and edited Programs,
++/// and requires a real APFS patch, not a second cold emission.
++test "K2 Intel Darwin private Program runs cold, unchanged and reader-edited signed binaries on Intel" {
++    if !blood.dev.intel_selected_host() { return }
++    provide { std.os.Libc, std.sys.Host, NoDevProviderProbe } {
++        let translated = std.sys.command("/usr/sbin/sysctl")
++        std.sys.arg(mut translated,"-in"); std.sys.arg(mut translated,"sysctl.proc_translated")
++        if std.sys.Process.run_status(translated)?.stdout.trim() == "1" { return }
++        let vendor = std.sys.command("/usr/sbin/sysctl")
++        std.sys.arg(mut vendor,"-n"); std.sys.arg(mut vendor,"machdep.cpu.vendor")
++        assert std.sys.Process.run_status(vendor)?.stdout.trim() == "GenuineIntel"
++        let env_names: Vec<str> = ["BLOOD_DEV_FRESH"]
++        let old_env = dx_save_env(env_names.clone())
++        defer { dx_restore_env(env_names,old_env) }
++        blood.drive_core.host_setenv("BLOOD_DEV_FRESH","")
++        let raw = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp","blood-k2-intel-program")?
++        defer { std.sys.Fs.remove_tree(raw) ?? () }
++        let base = std.sys.Fs.resolve(raw)?
++        let cache = "$base/cache"
++        let store = "$base/store"
++        let out = "$base/app"
++        std.sys.Fs.make_dir_all(cache.clone())?
++        let cuts = blood.store_v2.Cuts {}
++        blood.store_v2.initialize(store.clone(),blood.query.IMAGE_WRITER,blood.query.IMAGE_BRANCH,mut cuts)?
++        let pkg = blood.PkgMeta { id: blood.PackageId.of_root("pkg/app"), trust: .Std, allow_ffi: false, is_root: true,
++            is_external: false, caps: 0u32, test_caps: 0u32, root: "pkg/app", entry: "" }
++        let names = Map.new<blood.PackageId,str>()
++        names.insert(pkg.id,"app")
++        let owner = blood.store_v2.recover_tip(store.clone())?
++        di_objc_ingest(mut owner,pkg.clone(),names.clone(),"namespace app;\nfn main() -> u8 { 41u8 }\n","intel-cold")?
++        let main_id: Option<blood_core.DefId> = .None
++        for row in owner.admit_catalog()? {
++            if blood.ingest.vis_label(row.name.label) == "main" { main_id = .Some(row.id) }
++        }
++        let product = blood.query.member_product(main_id ?? fail NotFound {},.Link)
++        let target = "x86_64-apple-darwin"
++        let req = di_objc_req(product.clone(),pkg.clone(),cache,target)
++        let emitter = compiler.unit_emitter_id(blood.Hash.def(ed_hash(9851)),"")?
++        let id = BinaryIdentity { image: di_hash(88), stages: blood.drive_core.StageIds.ephemeral("k2-private-intel"), emitter: emitter.clone(), query: di_hash(88), comptime: di_hash(88) }
++        let opts = ConductBuildOptions { target: target.clone(), objs_dir: "$base/objects", cc_path: "/usr/bin/clang", jobs: 1u64,
++            dev_backend: .Some(.MacX64), host_cache_access: .ReadOnly }
++        let st = dev_stream_for(product,.Dev,opts,emitter,id.image,out,true) ?? return assert false
++        assert st.intel_macho
++        let first: u64 = 0
++        let before = blood.zero_hash()
++        let prev_provider: str = ""
++        for it in 0u64..3u64 {
++            let active = blood.store_v2.recover_tip(store.clone())?
++            if it == 2 {
++                di_objc_ingest(mut active,pkg.clone(),names.clone(),"namespace app;\nfn main() -> u8 { 42u8 }\n","intel-patch")?
++            }
++            let cs = blood.query.QuerySession.check(move active,req.clone())?
++            defer { cs.close() }
++            assert cs.is_clean()
++            let link = cs.selected_link(product.clone())?
++            let c = dev_image_contract(cs,.Single(product.clone()),.MacX64,.Dev,opts,id,selection_provider(link))
++            let result = dev_image_for(mut cs,move c,link.units.clone(),.Some(st.clone()),opts,out,Map.new(),move DevPackage{},std.rt.monotonic_ns(),true)?
++            let .Some(DevPublished { image: .MacX64(img), primary_digest: .Some(d), provider_tool: .Some(_), provider_cc: .Some(_), .. }) = result else {return assert false}
++            let verify = std.sys.command("/usr/bin/codesign")
++            std.sys.arg(mut verify,"--verify"); std.sys.arg(mut verify,"--strict"); std.sys.arg(mut verify,out)
++            assert std.sys.Process.run_status(verify)?.status == .Code(0)
++            let expect: u8 = if it == 2 {42} else {41}
++            assert std.sys.Process.run_status(std.sys.command(out.clone()))?.status == .Code(expect)
++            if it == 0 { first=img.inode(); before=d; prev_provider=img.provider_dir() }
++            else if it == 1 { assert first==img.inode() && before==d && img.provider_dir()==prev_provider }
++            else {
++                assert first!=img.inode() && before!=d && img.provider_dir()==prev_provider
++                assert img.stats().patch_ns>0 && img.stats().functions_compiled>0 && img.stats().pages_rehashed>0
++            }
++        }
++    }
++}
+diff --git a/compiler/emit/dev/intel_selection.blood b/compiler/emit/dev/intel_selection.blood
+new file mode 100644
+--- /dev/null
++++ b/compiler/emit/dev/intel_selection.blood
+@@ -0,0 +1,159 @@
++/// K2 Program image adapter for Darwin x86_64. An Intel index is complete, never a
++/// Linux .k2.hot table or an Apple-Silicon split shell. A stream lock serializes the
++/// selected graph, signed publication and final index seal. This does not select a
++/// public backend or opt a Program into selected-test execution.
++namespace blood.emit;
++
++priv const DEV_INTEL_K2_SCHEMA: str = "b2.k2.macos-x64.program.v1"
++
++@derive(bind.Pack)
++priv struct DevIntelK2State {
++    priv schema: str = DEV_INTEL_K2_SCHEMA
++    priv cc: CcIdentity
++    priv apple_objc: bool
++    priv directory: DevDirectory
++    priv primary: blood.Hash
++    priv runtime: blood.Hash
++    priv receipt: blood.Hash
++}
++
++priv fn dev_intel_k2_admits(backend: DevBackend, target: str, purpose: blood.drive_core.EmitPurpose, single: bool) -> bool {
++    backend is .MacX64 && purpose is .Dev && single
++        && compiler.target_from_triple(target) is .Some(.X86_64MacOs)
++}
++
++priv fn dev_intel_program_contract(c: DevContract) -> bool {
++    dev_intel_k2_admits(c.backend,c.target,c.purpose,c.selection is .Single)
++}
++
++priv fn dev_intel_tool_matches(pin: DevIntelPin, tool: DevProviderTool) -> bool {
++    tool.x64_tools is .None && tool.tool == pin.tool && tool.generation == pin.tool_generation
++}
++
++priv fn dev_intel_tool_probe(c: DevContract) -> Option<(DevProviderTool, CcIdentity)> needs { std.os.Libc, DevProviderProbe } {
++    DevProviderProbe.before_provider()
++    let pre = dev_capture_provider_tool(false,c.clang,c.target) ?? return .None
++    let cc = (try dev_provider_cc(c.clang,c.target)).ok() ?? return .None
++    if !(compiler.target_from_triple(cc.target) is .Some(.X86_64MacOs)) || !(cc.backend is .Clang) { return .None }
++    let live = selection_same_provider_tool(false,c.clang,c.target,.Some(pre.clone())) ?? return .None
++    .Some((live,cc))
++}
++
++/// Verify both ends of the RPATH edge actually use thin Intel Mach-O headers.
++priv fn dev_intel_k2_header(bytes: [u8], kind: u32) -> bool {
++    bytes.len() >= 32 && binfmt.u32_le(bytes,0) == .Some(binfmt.MH_MAGIC_64)
++        && binfmt.u32_le(bytes,4) == .Some(binfmt.CPU_TYPE_X86_64)
++        && binfmt.u32_le(bytes,8) is .Some(sub) && (sub & 0x7fff_ffffu32) == 3u32
++        && binfmt.u32_le(bytes,12) == .Some(kind)
++}
++
++priv fn dev_intel_k2_file_type(path: str, generation: ToolGeneration, kind: u32) -> bool needs { std.os.Libc } {
++    let (fd,st,n) = emit_open_regular_file(path) ?? return false
++    defer { std.os.close_quiet(move fd) }
++    if n < 32 || tool_generation(st) != generation || std.sys.stat_uid(st) != blood.dev.worker_uid() { return false }
++    let header = std.bytes.Bytes.with_capacity(32)
++    let got = header.read_at(fd.borrow().raw_fd(),0u64,32u64) ?? return false
++    got == 32 && dev_intel_k2_header(header.view_of(),kind)
++}
++
++/// Bind the publisher's inode, length and mtime, original tool + runtime generations,
++/// receipt's expected runtime bytes, and finished-build output digest domain. The
++/// cache open's generation is never substituted for a mismatching byte digest.
++priv fn dev_intel_publication_proofs(image: blood.dev_arm64.IntelMachImage, pin: DevIntelPin, tool: DevProviderTool, prior: Option<(blood.Hash,blood.Hash)> = .None) -> Option<(blood.Hash, blood.Hash, blood.Hash)> needs { std.os.Libc } {
++    if !image.receipt_ready() || !dev_intel_tool_matches(pin,tool) || !dev_intel_pin_current(pin) { return .None }
++    let lib = "${image.provider_dir()}/${blood.dev_arm64.DEV_DYLIB}"
++    if lib != pin.provider { return .None }
++    let executable = dev_generation(image.path()) ?? return .None
++    if !dev_intel_k2_file_type(image.path(),executable,binfmt.MH_EXECUTE) || !dev_intel_k2_file_type(lib,pin.runtime,binfmt.MH_DYLIB) { return .None }
++    let primary = dev_hash_verified_file(image.path(),.Some((image.inode(),image.size(),image.modified())),.Some(executable),.None) ?? return .None
++    let receipt = dev_darwin_provider_receipt(image.provider_dir()) ?? return .None
++    let receipt_stamp = dev_digest("b2.k2.macos-x64.provider-receipt.v1",receipt)
++    let runtime = if prior is .Some((expected,want_receipt)) {
++        if receipt_stamp != want_receipt { return .None }
++        // The cache seals a full image-domain digest of the verified signed provider.
++        // A changed receipt, replacement generation or byte digest cannot reuse that proof.
++        let live = dev_hash_verified_file(lib,.None,.Some(pin.runtime),.Some(receipt.digest)) ?? return .None
++        if live != expected { return .None }
++        live
++    } else {
++        let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read_regular_bounded_nofollow(lib,blood.dev.INTEL_SNAPSHOT_LIMIT) ?? return .None }
++        if std.enc.hex_32(std.hash.blake3(bytes.view_of())) != receipt.digest || !image.verifies_provider(bytes.view_of(),receipt.exports) { return .None }
++        blood.digest(OUTPUT_FILE_DOMAIN,bytes.view_of())
++    }
++    if !dev_intel_pin_current(pin) || dev_generation(image.path()) != .Some(executable) { return .None }
++    .Some((primary,runtime,receipt_stamp))
++}
++
++priv fn dev_intel_k2_result(move image: blood.dev_arm64.IntelMachImage, pin: DevIntelPin, move tool: DevProviderTool, move cc: CcIdentity, primary: blood.Hash, runtime: blood.Hash) -> DevPublished {
++    let companions = Map.new<str,blood.Hash>()
++    companions.insert(pin.provider.clone(),runtime)
++    DevPublished { image: .MacX64(image), primary_digest: .Some(primary), companions, provider_tool: .Some(tool), provider_cc: .Some(cc) }
++}
++
++priv fn dev_intel_selection_cold(mut cs: blood.query.QuerySession, mut selection: DevSelection, stream: Option<DevStream>, path: str, move package: DevPackage, host_cache: Option<str>, host_cache_access: HostCacheAccess, start: u64) -> DevPublished needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault, blood.dev.Fallback } {
++    let c = selection.contract.clone()
++    if !dev_intel_program_contract(c) || !package.proved { fail blood.dev.Fallback { reason: "expected a proved Intel Darwin Program" } }
++    let out = dev_canonical_output_path(path) ?? fail blood.dev.Fallback { reason: "cannot canonicalize Intel Darwin output" }
++    if stream is .Some(st) && (!st.intel_macho || st.testing || st.standalone || st.no_cc_layer1 || st.path != out) {
++        fail blood.dev.Fallback { reason: "incorrect Intel Darwin stream" }
++    }
++    let (tool,cc) = dev_intel_tool_probe(c) ?? fail blood.dev.Fallback { reason: "Intel Darwin provider compiler changed" }
++    let built = dev_intel_program_cold(mut cs,mut selection,out,move package,cc,host_cache,host_cache_access,start)?
++    let (primary,runtime,receipt) = dev_intel_publication_proofs(built.index.image,built.pin,tool) ?? fail blood.dev.Fallback { reason: "unverified Intel Darwin publication" }
++    let idx = DevIntelIndex { image: built.index.image, version: built.index.version, state: DevIntelK2State {
++        directory: built.index.state, cc: cc.clone(), apple_objc: built.apple_objc, primary, runtime, receipt,
++    } }
++    let indexed = false
++    if stream is .Some(st) {
++        indexed = dev_intel_commit(st,idx,built.pin)
++        if !indexed { fail blood.dev.Fallback { reason: "could not seal Intel Darwin Program" } }
++    }
++    let stats = idx.image.stats()
++    dev_stats("backend=dev-macos-x64 mode=cold route=query indexed=$indexed functions=${stats.functions_compiled} bytes=${stats.bytes_compiled} pages=${stats.pages_rehashed} total_ns=${std.rt.monotonic_ns() - start}")
++    dev_intel_k2_result(move idx.image,built.pin,move tool,move cc,primary,runtime)
++}
++
++/// Patch only proved changed readers; retain no old bodies with mismatching ABI/provenance.
++/// The signed clone is published by the Mach-O writer's compare-and-swap, not in-place edits.
++/// The encoder writes a full new typed index, so it can record the exact new inlining sets.
++priv fn dev_intel_selection_reuse(mut cs: blood.query.QuerySession, c: DevContract, rows: Vec<blood.query.DevRow>, sources: Map<blood.link.UnitId, compiler.UnitSource>, st: DevStream, start: u64) -> Option<DevPublished> needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault } {
++    if !dev_intel_program_contract(c) || !st.intel_macho || st.testing || st.standalone || st.no_cc_layer1 { return .None }
++    let before = dev_generation(st.path) ?? return .None
++    let (idx,pin) = dev_intel_open<DevIntelK2State>(st) ?? return .None
++    if idx.state.schema != DEV_INTEL_K2_SCHEMA { return .None }
++    let (tool,cc) = dev_intel_tool_probe(c) ?? return .None
++    if idx.state.cc != cc { return .None }
++    if dev_intel_publication_proofs(idx.image,pin,tool,.Some((idx.state.runtime,idx.state.receipt))) != .Some((idx.state.primary,idx.state.runtime,idx.state.receipt)) { return .None }
++    let (graph,changed) = selection_diff_with(c.provider,rows,sources,idx.state.directory) ?? return .None
++    if !dev_delta_fits(idx.state.directory,graph) { return .None }
++    // Also checks the active QuerySession's fence on an exact hit.
++    let inputs = selection_inputs(mut cs,c,idx.state.apple_objc,rows,sources,changed,cc)?
++    if inputs.len() != graph.changes.len() { return .None }
++    let n = inputs.len()
++    let mode: str = "warm"
++    let pages: u64 = 0
++    let bytes: u64 = 0
++    if n != 0 {
++        for u in inputs {
++            if !(compiler.target_from_triple(u.target) is .Some(.X86_64MacOs)) || !(u.rt_mode is .Program) { return .None }
++        }
++        let (plan,replaced) = dev_stage_units(move inputs,graph,idx.state.directory,idx.image.function_names(),false,.Some(.MacX64))? ?? return .None
++        if !dev_glue_fits(idx.state.directory,emit_glue_refs(plan.pool.defs.values_view())) { return .None }
++        if !dev_intel_pin_current(pin) { return .None }
++        let stats = blood.dev_arm64.patch_intel_objects(mut idx.image,plan.objects) ?? return .None
++        for id in replaced.keys_view() {
++            let body = replaced.lookup(id) ?? return .None
++            idx.state.directory.bodies.insert(id,body)
++        }
++        let (primary,runtime,receipt) = dev_intel_publication_proofs(idx.image,pin,tool,.Some((idx.state.runtime,idx.state.receipt))) ?? return .None
++        if runtime != idx.state.runtime || receipt != idx.state.receipt { return .None }
++        idx.state.primary = primary
++        idx.version.planner_stamp = c.fence
++        if !dev_intel_commit(st,idx,pin) { return .None }
++        mode = "patch"
++        pages = stats.pages_rehashed
++        bytes = stats.bytes_compiled
++    } else if !dev_intel_pin_current(pin) || dev_generation(st.path) != .Some(before) { return .None }
++    dev_stats("backend=dev-macos-x64 mode=$mode route=query indexed=true functions=$n bytes=$bytes pages=$pages total_ns=${std.rt.monotonic_ns() - start}")
++    .Some(dev_intel_k2_result(move idx.image,pin,move tool,move cc,idx.state.primary,idx.state.runtime))
++}
+diff --git a/compiler/emit/dev/intel_selection_tests.blood b/compiler/emit/dev/intel_selection_tests.blood
+new file mode 100644
+--- /dev/null
++++ b/compiler/emit/dev/intel_selection_tests.blood
+@@ -0,0 +1,25 @@
++namespace blood.emit;
++
++test "K2 Intel Program cannot be admitted as Linux x64, Apple silicon, selected tests or cohorts" {
++    let mac = "x86_64-apple-darwin"
++    assert dev_intel_k2_admits(.MacX64,mac,.Dev,true)
++    assert !dev_intel_k2_admits(.X64,mac,.Dev,true)
++    assert !dev_intel_k2_admits(.Arm64,mac,.Dev,true)
++    assert !dev_intel_k2_admits(.MacX64,"x86_64-unknown-linux-gnu",.Dev,true)
++    assert !dev_intel_k2_admits(.MacX64,"aarch64-apple-darwin",.Dev,true)
++    assert !dev_intel_k2_admits(.MacX64,mac,.Test,true)
++    assert !dev_intel_k2_admits(.MacX64,mac,.Dev,false)
++}
++
++test "K2 Intel refuses a substituted x64 ELF, arm64 dylib, or x86 Mach-O of the wrong kind" {
++    let h: Vec<u8> = [0xcfu8,0xfa,0xed,0xfe,7,0,0,1,3,0,0,0,6,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
++    assert dev_intel_k2_header(h.view_of(),binfmt.MH_DYLIB)
++    assert !dev_intel_k2_header(h.view_of(),binfmt.MH_EXECUTE)
++    assert !dev_intel_k2_header(h.view_of()[0..31],binfmt.MH_DYLIB)
++    h[4] = 12u8
++    assert !dev_intel_k2_header(h.view_of(),binfmt.MH_DYLIB)
++    h[4] = 7u8; h[8] = 8u8
++    assert !dev_intel_k2_header(h.view_of(),binfmt.MH_DYLIB)
++    h[8] = 3u8; h[0] = 0x7fu8; h[1] = 0x45u8; h[2] = 0x4cu8; h[3] = 0x46u8
++    assert !dev_intel_k2_header(h.view_of(),binfmt.MH_DYLIB)
++}
+diff --git a/compiler/emit/dev/selection.blood b/compiler/emit/dev/selection.blood
+--- a/compiler/emit/dev/selection.blood
++++ b/compiler/emit/dev/selection.blood
+@@ -333,7 +333,7 @@
+     .Some(digest)
+ }
+ 
+-priv fn dev_arm64_receipt_digest(rpath: str) -> Option<str> needs { std.os.Libc } {
++priv fn dev_darwin_provider_receipt(rpath: str) -> Option<blood.dev_arm64.ProviderReceipt> needs { std.os.Libc } {
+     let dir_hash = blood.drive_core.path_basename(rpath)
+     if dir_hash == "" { return .None }
+     let .Some((fd, st, len)) = emit_open_regular_file("$rpath/receipt") else { return .None }
+@@ -348,6 +348,11 @@
+     if tool_generation(after) != gen { return .None }
+     let receipt = (try blood.dev.decode<blood.dev_arm64.ProviderReceipt>(raw.view_of())).ok() ?? return .None
+     if receipt.hash != dir_hash || receipt.digest.len != 64u64 { return .None }
++    .Some(receipt)
++}
++
++priv fn dev_arm64_receipt_digest(rpath: str) -> Option<str> needs { std.os.Libc } {
++    let receipt = dev_darwin_provider_receipt(rpath) ?? return .None
+     .Some(receipt.digest)
+ }
+ 
+@@ -385,7 +390,7 @@
+ /// Stage an arm64 delta and confirm `dev_hot_deps_fit_map` before `patch_objects` writes to disk.
+ priv fn selection_arm64_delta(move inputs: Vec<compiler.UnitInput>, graph: DevGraphStamps, hot: DevHot, mut dir: DevDirectory, mut image: blood.dev_arm64.Image) -> bool needs { std.os.Libc } fails { EmitFault } {
+     if inputs.len() == 0 { return graph.changes.len() == 0 && dev_delta_fits(dir, graph) }
+-    let (plan, staged) = dev_stage_units(move inputs, graph, dir, image.functions, false)? ?? return false
++    let (plan, staged) = dev_stage_units(move inputs, graph, dir, image.functions, false, .Some(.Arm64))? ?? return false
+     if !dev_glue_fits(dir, emit_glue_refs(plan.pool.defs.values_view())) { return false }
+     if !dev_hot_deps_fit_map(hot, staged, graph.changes) { return false }
+     let _ = blood.dev_arm64.patch_objects(mut image, plan.objects) ?? return false
+@@ -424,6 +429,7 @@
+     let primary_digest: Option<blood.Hash> = .None
+     let dyn_companion: Option<(str, blood.Hash)> = .None
+     idx.image = match move idx.image {
++        .MacX64(_) => return .None
+         .X64(image) => {
+             if !(contract.backend is .X64) { return .None }
+             if contract.selection is .Batch(batch) && !(image.roots is .Tests(slots) && slots.len() == batch.products.len()) { return .None }
+@@ -470,6 +476,7 @@
+     }
+     let written = dev_hot_patch(stream, idx, move hot, graph.changes) ?? return .None
+     match move idx.image {
++        .MacX64(_) => return .None
+         .X64(image) => {
+             let a = ack ?? return .None
+             let is_dyn = idx.dynamic is .Some
+@@ -1007,6 +1014,9 @@
+ 
+ priv fn selection_cold(mut cs: blood.query.QuerySession, mut selection: DevSelection, stream: Option<DevStream>, path: str, move package: DevPackage, host_cache: Option<str>, host_cache_access: HostCacheAccess, start: u64, strict: bool) -> DevPublished needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault, blood.dev.Fallback } {
+     let c = selection.contract.clone()
++    if c.backend is .MacX64 {
++        return dev_intel_selection_cold(mut cs, mut selection, stream, path, move package, host_cache, host_cache_access, start)?
++    }
+     let dir = DevDirectory { provider: c.provider }
+     let prepared: Option<SelectionPrepared> = .None
+     let reused: Option<(DirectWorkerCtx, DirectEmitInput, DevUnits, u64, u64)> = .None
+@@ -1094,20 +1104,22 @@
+ }
+ 
+ priv fn dev_image_for(mut cs: blood.query.QuerySession, move contract: DevContract, single_rows: Vec<blood.query.DevRow>, stream: Option<DevStream>, opts: ConductBuildOptions, path: str, sources: Map<blood.link.UnitId, compiler.UnitSource>, move package: DevPackage, start: u64, strict: bool) -> Option<DevPublished> needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault } {
+-    if contract.backend is .Arm64 && !package.proved {
++    if (contract.backend is .Arm64 || contract.backend is .MacX64) && !package.proved {
+         return selection_decline_published("unprovable package link inputs", strict)?
+     }
+     let fd: Option<std.os.Fd> = if stream is .Some(held) { .Some(dev_lock(held) ?? return selection_decline_published("image lock", strict)?) } else { .None }
+     defer { dev_unlock(move fd) }
+     if stream is .Some(held) && !blood.drive_core.env_is_one("BLOOD_DEV_FRESH") {
+-        let hit = match contract.selection {
++        let hit = if contract.backend is .MacX64 {
++            dev_intel_selection_reuse(mut cs, contract, single_rows, sources, held, start)?
++        } else { match contract.selection {
+             .Single(_) => selection_patch_with(
+                 mut cs, contract, single_rows, sources, held, path, start, strict,
+             )?
+             .Batch(b) => selection_patch_with(
+                 mut cs, contract, b.link.units, sources, held, path, start, strict,
+             )?
+-        }
++        } }
+         if hit is .Some(published) { return .Some(published) }
+     }
+     let rows: Vec<blood.query.DevRow> = match contract.selection {
+diff --git a/compiler/runner/selected_test_exec.blood b/compiler/runner/selected_test_exec.blood
+--- a/compiler/runner/selected_test_exec.blood
++++ b/compiler/runner/selected_test_exec.blood
+@@ -498,6 +498,7 @@
+     match move choice {
+         .Binary(path) => .Ok(NativeLaunch { bin: path, jit: Option<TestJit>.None, require: false, named: false })
+         .Image(image, native) => match move image {
++            .MacX64(_) => .Err("Intel Darwin Program image is not a selected-test module")
+             .X64(x) => {
+                 if blood.drive_core.env_text("BLOOD_DEV_JIT") == "0" { return .Err("the x64 test image needs the in-process worker") }
+                 .Ok(NativeLaunch { bin: t.name.clone(), jit: Option<TestJit>.Some(TestJit.X64(x)), require: false, named: true })

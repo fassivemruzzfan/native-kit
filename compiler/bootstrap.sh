@@ -204,6 +204,9 @@ case "$1" in
             "compiler/asm/darwin_x64_cold_tests.blood|Intel Darwin direct cold units emit" \
             "compiler/asm/darwin_x64_cold_tests.blood|Intel Darwin FFI address relocations" \
             "compiler/asm/darwin_x64_cold_tests.blood|Intel Darwin cold object links and runs" \
+            "compiler/emit/native_dev_tests.blood|Intel Darwin cold projection verifies Program input" \
+            "compiler/emit/native_dev_tests.blood|Intel Darwin backend is an internal typed target" \
+            "compiler/emit/dev_incremental_tests.blood|dev_lower_input and dev_stage_units inline leaves, record deps, and fail closed" \
             "compiler/comptime/wx_tests.blood|Darwin native comptime selects" \
             "compiler/comptime/wire_tests.blood|tagged cell frees its owned fields once and retry fails closed NullPointer" \
             "compiler/comptime/worker_tests.blood|worker one-shot mode" \
@@ -221,6 +224,7 @@ case "$1" in
             cat "$work/port-regression.json"
             jq -e '.ok == true and .executed == 1 and .failed == 0 and .refused == 0 and .skipped == 0' "$work/port-regression.json" >/dev/null
         done
+        bash "$here/test-k2-intel-program.sh" "$blood" "$boot" "$work/install/std-store"
         # Companion developer tool: same minimal workspace as upstream release.
         mkdir -p "$work/bdev-ws/pkg" "$work/bdev-ws/apps"
         cp -R "$src/std" "$work/bdev-ws/std"
