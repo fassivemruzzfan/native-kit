@@ -81,6 +81,20 @@ grep -Eq 'artifact hit=1' receipt2.log || { cat receipt2.log >&2; exit 1; }
 BLOOD_EXPERIMENTAL_MACX64_DIRECT=0 reject "$tmp/live"; preserved
 BLOOD_EXPERIMENTAL_MACX64_DIRECT=true reject "$tmp/live"; preserved
 BLOOD_DEV_BACKEND=llvm reject "$tmp/live"; preserved
+# Seed a real, ordinary LLVM optimized receipt, then repeat the exact same request
+# under env-only strict acceptance. A previous success must not bypass the gate.
+env_build() { b --json build --dev --opt 2 demo.main -o "$tmp/optimized"; }
+BLOOD_EXPERIMENTAL_MACX64_DIRECT=0 BLOOD_DEV_STRICT=1 env_build >ordinary.json
+jq -e '.route=="query-v2" and .ok' ordinary.json >/dev/null
+"$tmp/optimized" >actual; cmp actual expected
+cp "$tmp/optimized" "$tmp/ordinary-good"
+if BLOOD_DEV_STRICT=1 env_build >env-refused.json; then echo 'env-only strict hit ordinary LLVM receipt' >&2; exit 1; fi
+jq -e '.ok==false and .error=="host_refused" and (.message|contains("--no-fallback"))' env-refused.json >/dev/null
+cmp "$tmp/optimized" "$tmp/ordinary-good"
+# Explicit LLVM remains an intentional choice for env-only strict; --no-fallback above does not.
+BLOOD_DEV_BACKEND=llvm BLOOD_DEV_STRICT=1 env_build >explicit-llvm.json
+jq -e '.route=="query-v2" and .ok' explicit-llvm.json >/dev/null
+"$tmp/optimized" >actual; cmp actual expected
 cmp head.before db/k2/HEAD; cmp kcache.before db/k2-cache/HEAD
 [[ ! -e db/k2-cache/image/HEAD && $(cat db/pack.wal) == closed ]]
 # Material native inputs must go through the Darwin proof. A Linux x64 early

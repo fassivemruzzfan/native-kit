@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real Intel Darwin Program object/provider ABI, cold-link + architecture-qualified execution.
 Linux requires an explicitly identified independent libSystem .tbd; it can only cross-link.
-The fixture never supplies dummy allocator/trap/TLS implementations or uses dynamic_lookup.
+The positive fixture never supplies dummy runtime hooks or uses dynamic_lookup. Signed negative fixtures are verified, never executed.
 """
 import argparse, hashlib, json, os, platform, shutil, struct, subprocess, tempfile
 from pathlib import Path
@@ -99,6 +99,8 @@ def verify(a, work, env):
     run(exe+['host.o',lib,*platform_lib,'-o','proof'],work,env)
     macho(work/lib,6); macho(work/'proof',2)
     if hasattr(a,'writer') and a.writer:
+        from provider_policy import build_policy_controls
+        build_policy_controls(work, env, native, cc, flags, dylib, [*mods, 'driver.o', *bodies, *platform_lib], run)
         shutil.copyfile(work/lib,work/'verify-provider.dylib')
         run([a.writer],work,env)  # exact provider symtab + exports trie + signature; wrong CPU is rejected.
 

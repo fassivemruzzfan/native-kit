@@ -20,3 +20,13 @@ python3 compiler/tests/dev-program/test.py --source /path/to/patched-blood --blo
 A platform mismatch, unexpected export, unresolved runtime symbol or successful negative link is a failure. The ordinary cold objects intentionally use the system linker's raw names. Published images separately use address getters and stable 16-byte entries; the generic ELF resident provider, Linux futex syscall and ARM64 veneer encoding are not interchangeable.
 
 On an x86-64 Linux host, the optional `--linux-cpu-control` step translates only Mach-O relocation records to corresponding ELF relocations. It executes the emitted instruction bytes with the compiler-emitted typed ownership routines, aligned sentinel, and Darwin parking implementation. Its OS-call adapter tests optional symbols both present and absent (including equality, inequality and error); this is not a macOS or dyld run. It requires a Clang with a native x86-64 Linux backend.
+
+
+The gate also relinks the very same Program objects and export list using ld64's ordinary flags.
+Signed chained-fixup and classic-binding providers with explicit library ordinals must pass.
+A signed flat-namespace image and two-level images containing a process-wide dynamic lookup
+must fail, including a classic lazy call. All negatives retain the expected CPU, install name,
+CodeDirectory and exports; none are loaded. Both the symbol table and the dyld binding records
+are tested independently. The format check allows weak imports bound to an explicit dependency,
+not implicit host, flat, or global weak lookup. A passing cross-format run does not establish
+that dyld executed these bytes on Intel macOS.

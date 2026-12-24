@@ -1,0 +1,188 @@
+diff --git a/compiler/dev_arm64/intel_provider_imports.blood b/compiler/dev_arm64/intel_provider_imports.blood
+new file mode 100644
+--- /dev/null
++++ b/compiler/dev_arm64/intel_provider_imports.blood
+@@ -0,0 +1,157 @@
++/// A sealed Intel Program dylib is linked against named dependencies, never symbols supplied by
++/// an unspecified host. MH_NOUNDEFS can be set even on a real "-undefined dynamic_lookup" link.
++/// Check both the nlist entries and every effective dyld binding, including stripped dyld imports.
++/// This is deliberately not an SDK availability check or a general-purpose Mach-O loader.
++namespace blood.dev_arm64;
++
++priv fn intel_provider_twolevel(flags: u32) -> bool {
++    (flags & 0x180u32) == 0x80u32
++}
++
++priv fn intel_import_name(table: [u8], off: u64) -> bool {
++    if off >= table.len || table[off] == 0u8 { return false }
++    let end = off + std.num.min(table.len - off, 4097u64)
++    std.bytes.find_byte(table, off, end, 0u8) < end
++}
++
++/// n_desc's upper byte is a library ordinal; 0, 0xfe and 0xff do not name dependencies.
++/// Also inspect prebound-undefined entries. An ordinary weak import still has a real ordinal.
++priv fn intel_provider_nlists(bytes: [u8], file: binfmt.Mach64File, deps: u64) -> bool {
++    let t = file.symtab ?? return false
++    let rows = binfmt.span(bytes, t.symoff.to_u64(), t.nsyms.to_u64() * 16u64) ?? return false
++    let names = binfmt.span(bytes, t.stroff.to_u64(), t.strsize.to_u64()) ?? return false
++    for i in 0u64..t.nsyms.to_u64() {
++        let pos = i * 16u64
++        let flags = rows[pos + 4u64]
++        let kind = flags & binfmt.N_TYPE
++        if (flags & binfmt.N_STAB) != 0 || (flags & binfmt.N_EXT) == 0 { continue }
++        if kind == binfmt.N_UNDF || kind == binfmt.N_PBUD {
++            let ord = rows[pos + 7u64].to_u64()
++            if ord == 0u64 || ord > 253u64 || ord > deps { return false }
++            let name = binfmt.u32_le(rows, pos) ?? return false
++            if name == 0u32 || !intel_import_name(names, name.to_u64()) { return false }
++        }
++    }
++    true
++}
++
++/// dyld_chained_import, dyld_chained_import_addend and dyld_chained_import_addend64. The
++/// 8/16-bit field is unsigned through 0xf0/0xfff0; values above it encode special ordinals.
++priv fn intel_provider_chains(data: [u8], deps: u64) -> bool {
++    if data.len < 28u64 || binfmt.u32_le(data, 0u64) != .Some(0u32)
++        || binfmt.u32_le(data, 24u64) != .Some(0u32) { return false }
++    let start = (binfmt.u32_le(data, 8u64) ?? return false).to_u64()
++    let strings = (binfmt.u32_le(data, 12u64) ?? return false).to_u64()
++    let count = (binfmt.u32_le(data, 16u64) ?? return false).to_u64()
++    let kind = binfmt.u32_le(data, 20u64) ?? return false
++    if start > data.len || strings > data.len { return false }
++    if count == 0u64 { return kind <= 3u32 }
++    let stride: u64 = match kind { 1u32 => 4u64, 2u32 => 8u64, 3u32 => 16u64, _ => return false }
++    if start < 28u64 || strings < start || count > (strings - start) / stride { return false }
++    let pool = data[strings..data.len]
++    for i in 0u64..count {
++        let pos = start + i * stride
++        let lo = binfmt.u32_le(data, pos) ?? return false
++        let wide = kind == 3u32
++        let ord = if wide { lo & 0xffffu32 } else { lo & 0xffu32 }
++        if ord == 0u32 || ord.to_u64() > deps || ord > (if wide { 65520u32 } else { 240u32 }) {
++            return false
++        }
++        let name = if wide { binfmt.u32_le(data, pos + 4u64) ?? return false } else { lo >> 9u32 }
++        if !intel_import_name(pool, name.to_u64()) { return false }
++    }
++    true
++}
++
++/// Classic dyld normal, lazy, and weak streams are state machines. Validate at DO_BIND, not
++/// just at SET_ORDINAL; one lazy entry may not inherit the preceding entry's library or name.
++/// Process a repeat opcode once, not once per claimed target slot. Unsupported threaded/classic
++/// formats and global weak coalescing cannot establish a sealed external provider.
++priv fn intel_provider_bind_stream(data: [u8], deps: u64, lazy: bool) -> bool {
++    let cur = binfmt.SpanCursor.new(data)
++    let ord: u64 = 0u64
++    let named = false
++    while !cur.at_end() {
++        let byte = cur.read_u8() ?? return false
++        let op = byte & 0xf0u8
++        let imm = byte & 0x0fu8
++        match op {
++            0x00u8 => {
++                if imm != 0u8 { return false }
++                if !lazy {
++                    while !cur.at_end() { if cur.read_u8() != .Some(0u8) { return false } }
++                    return true
++                }
++                ord = 0u64; named = false
++            },
++            0x10u8 => { ord = imm.to_u64() },
++            0x20u8 => { ord = binfmt.read_uleb128(mut cur) ?? return false },
++            0x30u8 => { ord = 0u64 }, // self/main/flat/weak lookup never names a dependency
++            0x40u8 => {
++                let at = cur.offset()
++                let end = at + std.num.min(data.len - at, 4097u64)
++                let nul = std.bytes.find_byte(data, at, end, 0u8)
++                if nul == at || nul == end || !cur.seek(nul + 1u64) { return false }
++                named = true
++            },
++            0x50u8 => {},
++            0x60u8 => { let _ = binfmt.read_sleb128(mut cur) ?? return false },
++            0x70u8 | 0x80u8 => { let _ = binfmt.read_uleb128(mut cur) ?? return false },
++            0x90u8 | 0xa0u8 | 0xb0u8 | 0xc0u8 => {
++                let perform = true
++                if op == 0xa0u8 || op == 0xc0u8 {
++                    let first = binfmt.read_uleb128(mut cur) ?? return false
++                    if op == 0xc0u8 { let _ = binfmt.read_uleb128(mut cur) ?? return false; perform = first != 0u64 }
++                }
++                if perform && (!named || ord == 0u64 || ord > deps) { return false }
++            },
++            _ => return false
++        }
++    }
++    true
++}
++
++priv fn intel_provider_dyld(bytes: [u8], file: binfmt.Mach64File, deps: u64) -> bool {
++    if file.dysymtab is .Some(d) && d.nextrel != 0u32 { return false }
++    let chain = false
++    if file.chained_fixups is .Some(f) {
++        let part = binfmt.span(bytes, f.dataoff.to_u64(), f.datasize.to_u64()) ?? return false
++        if !intel_provider_chains(part, deps) { return false }
++        chain = true
++    }
++    let legacy = false
++    let cmds = binfmt.load_commands(file) ?? return false
++    let cur = cmds.cursor()
++    while !cur.done() {
++        let c = cur.next(bytes) ?? return false
++        // Old lazy-load dylib commands are not counted by the upstream parsed dependency list.
++        if c.cmd == 0x20u32 { return false }
++        if c.cmd != binfmt.LC_DYLD_INFO && c.cmd != binfmt.LC_DYLD_INFO_ONLY { continue }
++        if legacy || c.size < 48u32 { return false }
++        legacy = true
++        for k in 0u64..3u64 {
++            let p = c.at + 16u64 + 8u64 * k
++            let off = binfmt.u32_le(bytes, p) ?? return false
++            let size = binfmt.u32_le(bytes, p + 4u64) ?? return false
++            if size != 0u32 {
++                if chain { return false }
++                let part = binfmt.span(bytes, off.to_u64(), size.to_u64()) ?? return false
++                if !intel_provider_bind_stream(part, deps, k == 2u64) { return false }
++            }
++        }
++    }
++    cur.exhausted() && (chain || legacy)
++}
++
++priv fn intel_provider_dependency_count(file: binfmt.Mach64File) -> u64 {
++    let deps: u64 = 0u64
++    for lib in file.dylibs { if lib.cmd != binfmt.LC_ID_DYLIB { deps += 1u64 } }
++    deps
++}
++
++priv fn intel_provider_fixed_imports(bytes: [u8], file: binfmt.Mach64File) -> bool {
++    // The outer verifier accepts only thin images. LC_ID_DYLIB is never a dependency ordinal.
++    if file.slice_offset != 0u64 || file.slice_size != bytes.len { return false }
++    let deps = intel_provider_dependency_count(file)
++    intel_provider_nlists(bytes, file, deps) && intel_provider_dyld(bytes, file, deps)
++}
+diff --git a/compiler/dev_arm64/provision.blood b/compiler/dev_arm64/provision.blood
+--- a/compiler/dev_arm64/provision.blood
++++ b/compiler/dev_arm64/provision.blood
+@@ -73,7 +73,7 @@
+     let exports = compiler.sorted_text(b.exports.items_view())
+     modules.push(rt)
+     modules.push(b.ir)
+-    let key = std.hash.Blake3.derive_key(if intel { "blood.dev.darwin-x64.program.v1" } else { DEV_ABI })
++    let key = std.hash.Blake3.derive_key(if intel { "blood.dev.darwin-x64.program.v2" } else { DEV_ABI })
+     hash_input(mut key, src.rt)
+     hash_input(mut key, provision_flags(target))
+     hash_input(mut key, clang)
+@@ -413,6 +413,13 @@
+         fail invalid("unexpected development provider Mach-O header")
+     }
+     if target is .X86_64MacOs {
++        // Verify the linked artifact, not the linker's command line or MH_NOUNDEFS.
++        if !intel_provider_twolevel(file.header.flags) {
++            fail invalid("Intel Program provider requires a two-level namespace without forced flat lookup")
++        }
++        if !intel_provider_fixed_imports(bytes, file) {
++            fail invalid("Intel Program provider imports must bind to explicit dependent libraries")
++        }
+         let build = file.build ?? fail invalid("missing Intel provider build version")
+         if build.platform != binfmt.PLATFORM_MACOS || build.minos != 0x000e_0000u32 {
+             fail invalid("Intel Program provider must target macOS 14.0")

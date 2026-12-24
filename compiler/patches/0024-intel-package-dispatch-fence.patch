@@ -1,0 +1,61 @@
+diff --git a/compiler/emit/dev/image.blood b/compiler/emit/dev/image.blood
+--- a/compiler/emit/dev/image.blood
++++ b/compiler/emit/dev/image.blood
+@@ -51,7 +51,12 @@
+ /// after linking via `dev_native_pin_holds` before publishing. Packages without
+ /// native inputs return early with no disk reads.
+ pub fn dev_package(mut disk: blood.drive_core.Disk, opts: ConductBuildOptions, purpose: blood.drive_core.EmitPurpose) -> DevPackage needs { std.os.Libc } fails { EmitFault } {
+-    if !dev_has_native(opts) || dev_backend_for(opts) is .X64 { return DevPackage {} }
++    if !dev_has_native(opts) { return DevPackage {} }
++    if dev_backend_for(opts) is .X64 {
++        // A raw "x64" for Intel Darwin must be resolved before this call. Never
++        // attest a Darwin C source/object/framework as an empty Linux package.
++        return DevPackage { proved: !(compiler.target_from_triple(opts.target) is .Some(.X86_64MacOs)) }
++    }
+     dev_native_inputs(mut disk, opts, purpose, dev_provider_cc(opts.cc_path, opts.target)?)?
+ }
+ 
+diff --git a/compiler/emit/dev/intel_dispatch.blood b/compiler/emit/dev/intel_dispatch.blood
+--- a/compiler/emit/dev/intel_dispatch.blood
++++ b/compiler/emit/dev/intel_dispatch.blood
+@@ -85,7 +85,8 @@
+     // Test is offered only by the separate K2 selected-test planner after it resolved a typed host.
+     if purpose is .Test { return opts.dev_backend is .Some(.MacX64) }
+     if !(purpose is .Dev) || !strict { return false }
+-    if opts.dev_backend is .Some(backend) { return backend is .MacX64 || backend is .X64 }
++    // A bound .X64 is already ELF, not the unresolved "x64" spelling.
++    if opts.dev_backend is .Some(backend) { return backend is .MacX64 }
+     raw.trim() == "" || dev_backend_of(raw) is .Some(.X64)
+ }
+ 
+diff --git a/compiler/emit/dev/intel_dispatch_tests.blood b/compiler/emit/dev/intel_dispatch_tests.blood
+--- a/compiler/emit/dev/intel_dispatch_tests.blood
++++ b/compiler/emit/dev/intel_dispatch_tests.blood
+@@ -34,6 +34,7 @@
+     assert !dev_macx64_request(.Dev, t, ConductBuildOptions { emit_header:.Some("x.h") }, true, "x64")
+     assert !dev_macx64_request(.Dev, t, ConductBuildOptions { rt_prefix:"other" }, true, "x64")
+     assert !dev_macx64_request(.Dev, t, ConductBuildOptions { dev_backend:.Some(.Llvm) }, true, "x64")
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { dev_backend:.Some(.X64) }, true, "x64")
+     assert !dev_macx64_request(.Test, t, ConductBuildOptions { dev_backend:.Some(.X64) }, true, "x64")
+     assert dev_macx64_request(.Test, t, ConductBuildOptions { dev_backend:.Some(.MacX64) }, false, "x64")
+ }
+@@ -65,3 +66,19 @@
+         assert (try dev_image_backend(.Test, t, opts, true)) is .Err(_)
+     }
+ }
++
++test "Intel direct acceptance never proves Darwin package inputs as an empty ELF package" {
++    provide { std.os.Libc } {
++        let disk = blood.drive_core.system_disk()
++        let opts = ConductBuildOptions {
++            target:"x86_64-apple-darwin", dev_backend:.Some(.X64), cc_path:"/never/invoke/this",
++            link:NativeLinkSpec { c_sources:["missing-native.c"] }
++        }
++        assert !dev_package(mut disk, opts, .Dev)?.proved
++        assert !dev_package(mut disk, opts, .Test)?.proved
++        assert dev_package(mut disk, ConductBuildOptions {target:"x86_64-unknown-linux-gnu", ..opts.clone()}, .Dev)?.proved
++        // Normal typed Darwin must actually probe the tool/input, failing instead
++        // of accepting the nonexistent object or returning an empty proof.
++        assert (try dev_package(mut disk, ConductBuildOptions {dev_backend:.Some(.MacX64), ..opts.clone()}, .Dev)) is .Err(_)
++    }
++}

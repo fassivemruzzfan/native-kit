@@ -9,6 +9,8 @@ pub fn e_program_modules() -> u8 {
             let bytes = std.sys.Fs.read_regular_bounded_nofollow("verify-provider.dylib", 16777216u64) ?? return 45u8
             if (try verify_provider(bytes.view_of(), plan.exports, .X86_64MacOs)).is_err() { return 46u8 }
             if !(try verify_provider(bytes.view_of(), plan.exports, .Aarch64MacOs)).is_err() { return 47u8 }
+            let policy = e_provider_policy_controls(plan.exports)
+            if policy != 0u8 { return policy }
         }
         for i in 0u64..plan.modules.len() {
             if (try std.sys.Fs.write("provider-$i.ll", std.bytes.of_str(plan.modules[i]))).is_err() { return 42u8 }
@@ -17,6 +19,43 @@ pub fn e_program_modules() -> u8 {
         let symbols: str = ""
         for name in plan.exports { symbols.push("_$name\n") }
         if (try std.sys.Fs.write("provider.exports", std.bytes.of_str(symbols))).is_err() { return 44u8 }
+    }
+    0u8
+}
+
+/// Exercises both the independent truth sources and the real provider acceptance boundary.
+pub fn e_provider_policy_controls(exports: Vec<str>) -> u8 needs { std.sys.Fs } {
+    // Native test.py and its cross twin create the same ordinary signed linker fixtures.
+    // Each negative must fail for its specific policy, not a wrong export/list/signature.
+    if !(intel_provider_twolevel(0x85u32) && !intel_provider_twolevel(0x185u32)
+        && !intel_provider_twolevel(0x105u32) && !intel_provider_twolevel(0x5u32)) { return 60u8 }
+    for t in ["strict-chain", "strict-classic", "flat", "dynamic-chain", "dynamic-classic", "lazy-classic"] {
+        let control = std.sys.Fs.read_regular_bounded_nofollow("policy-$t.dylib", 16777216u64) ?? return 61u8
+        let b = control.view_of()
+        if (try binfmt.verify_adhoc(b)).is_err() { return 62u8 }
+        let f = binfmt.parse_macho64(b) ?? return 63u8
+        let nt = binfmt.defined_external_symbols(b, f) ?? return 64u8
+        let tr = binfmt.dyld_exported_symbols(b, f) ?? return 65u8
+        let ns = (try darwin_export_names(nt)).ok() ?? return 66u8
+        let ts = (try darwin_export_names(tr)).ok() ?? return 66u8
+        if ns != exports || ts != exports { return 66u8 }
+        if binfmt.install_name(f) != .Some(RUNTIME_PATH) || f.header.cputype != binfmt.CPU_TYPE_X86_64 { return 67u8 }
+        let positive = t.starts_with("strict-")
+        let flat = t == "flat"
+        if intel_provider_twolevel(f.header.flags) == flat || (f.chained_fixups is .Some) != t.ends_with("-chain") { return 68u8 }
+        let deps = intel_provider_dependency_count(f)
+        // Exercise both metadata sources separately: nlists must not mask a faulty
+        // chained/normal/lazy dyld check by short-circuiting the production AND.
+        if !flat && (intel_provider_nlists(b, f, deps) != positive || intel_provider_dyld(b, f, deps) != positive) { return 69u8 }
+        match try verify_provider(b, exports, .X86_64MacOs) {
+            .Ok(_) => { if !positive { return 70u8 } },
+            .Err(.InvalidIr(reason)) => {
+                let expected = if flat { "Intel Program provider requires a two-level namespace without forced flat lookup" }
+                    else { "Intel Program provider imports must bind to explicit dependent libraries" }
+                if positive || reason != expected { return 71u8 }
+            },
+            .Err(_) => return 72u8
+        }
     }
     0u8
 }

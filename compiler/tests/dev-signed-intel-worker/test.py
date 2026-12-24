@@ -32,7 +32,7 @@ def stage(source,work,publisher):
         (fixture/f'{name}.blood').unlink()
     for name in ('dev/wx','dev/cases','dev/packet','dev/selected_snapshot',
                  'dev_arm64/channel','dev_arm64/worker','dev_arm64/jit','dev_arm64/packet','dev_arm64/provision',
-                 'dev_arm64/intel_jit_layout','dev_arm64/intel_jit_map','dev_arm64/intel_jit_worker'):
+                 'dev_arm64/intel_jit_layout','dev_arm64/intel_jit_map','dev_arm64/intel_jit_worker','dev_arm64/intel_provider_imports'):
         shutil.copyfile(source/f'compiler/{name}.blood',fixture/(name.replace('/','_')+'.blood'))
     # Leave build/provision itself to Stage E. Keep the production pinned-fd walker,
     # checked exports, signature verification, dylib loader, packet transport

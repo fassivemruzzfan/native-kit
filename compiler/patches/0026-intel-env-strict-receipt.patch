@@ -1,0 +1,71 @@
+diff --git a/compiler/drive/build/intel_dispatch_tests.blood b/compiler/drive/build/intel_dispatch_tests.blood
+--- a/compiler/drive/build/intel_dispatch_tests.blood
++++ b/compiler/drive/build/intel_dispatch_tests.blood
+@@ -16,3 +16,18 @@
+         if !blood.emit.dev_macx64_experimental_host() { assert !qv2_native(cmd, t) }
+     }
+ }
++
++test "Intel direct acceptance env strict includes invalid options but not intentional LLVM" {
++    let tr: str = "x86_64-apple-darwin"
++    let cmd = Command.Build {entry:"example.main", out:"app", dev:true, opt:.Some(.O2)}
++    assert qv2_intel_env_strict_request(cmd, tr, true, "")
++    assert qv2_intel_env_strict_request(cmd, tr, true, " x64 ")
++    assert !qv2_intel_env_strict_request(cmd, tr, false, "x64")
++    for raw in ["llvm","native","arm64","x664"] { assert !qv2_intel_env_strict_request(cmd, tr, true, raw) }
++    assert !qv2_intel_env_strict_request(cmd, "x86_64-unknown-linux-gnu", true, "x64")
++    assert !qv2_intel_env_strict_request(Command.Build {entry:"example.main", out:"app", dev:false}, tr, true, "x64")
++    provide { std.os.Libc } {
++        assert qv2_build_no_fallback(Command.Build {entry:"example.main", out:"app", dev:true, no_fallback:true}, tr)
++        if !blood.emit.dev_macx64_experimental_host() { assert !qv2_build_no_fallback(cmd, tr) }
++    }
++}
+diff --git a/compiler/drive/build/intel_strict.blood b/compiler/drive/build/intel_strict.blood
+new file mode 100644
+--- /dev/null
++++ b/compiler/drive/build/intel_strict.blood
+@@ -0,0 +1,20 @@
++namespace blood.drive;
++
++/// The flag is always hard, on every backend. In the acceptance lane the
++/// environment form of strict must also refuse an unsupported flag before a
++/// normal LLVM artifact (including a finished-product hit) could satisfy it.
++/// Explicit LLVM/native, a foreign host, and builds outside the experiment
++/// retain upstream's ordinary policy.
++fn qv2_intel_env_strict_request(cmd: Command, target: str, strict: bool, raw: str) -> bool {
++    if !strict || !(cmd is .Build { dev:true, .. }) ||
++        !(compiler.target_from_triple(target) is .Some(.X86_64MacOs)) { return false }
++    raw.trim() == "" || blood.emit.dev_backend_of(raw) is .Some(.X64)
++}
++
++fn qv2_build_no_fallback(cmd: Command, target: str) -> bool needs { std.os.Libc } {
++    if cmd is .Build { no_fallback:true, .. } { return true }
++    if !(cmd is .Build { dev:true, .. }) || !(compiler.target_from_triple(target) is .Some(.X86_64MacOs)) { return false }
++    if !blood.drive_core.env_is_one("BLOOD_DEV_STRICT") { return false }
++    qv2_intel_env_strict_request(cmd, target, true, blood.drive_core.env_text("BLOOD_DEV_BACKEND")) &&
++        blood.emit.dev_macx64_experimental_host()
++}
+diff --git a/compiler/drive/build/product/verify.blood b/compiler/drive/build/product/verify.blood
+--- a/compiler/drive/build/product/verify.blood
++++ b/compiler/drive/build/product/verify.blood
+@@ -246,7 +246,7 @@
+     let target = qv2_target_triple(inv.cmd)
+     if compiler.target_from_triple(target) is .Some(.X86_64MacOs) {
+         let direct = qv2_native(inv.cmd, target)
+-        if direct || saved.dev_private_dir != "" || inv.cmd is .Build { no_fallback: true, .. } {
++        if direct || saved.dev_private_dir != "" || qv2_build_no_fallback(inv.cmd, target) {
+             if !direct || saved.dev_private_dir == "" || saved.dev_standalone || saved.dev_dynamic {
+                 return .Err("Intel direct receipt does not match current backend")
+             }
+diff --git a/compiler/drive/qv2/artifacts.blood b/compiler/drive/qv2/artifacts.blood
+--- a/compiler/drive/qv2/artifacts.blood
++++ b/compiler/drive/qv2/artifacts.blood
+@@ -1046,7 +1046,7 @@
+     // Skip direct dev-image assembly under scratch isolation: its emitted executable embeds paths
+     // into the provider directory, which cannot outlive the disposable scratch dir.
+     let native = !cold_oracle && !(env.cmd is .Build { strip_blame: true, .. }) && qv2_native(env.cmd, triple)
+-    let no_fallback = env.cmd is .Build { no_fallback: true, .. }
++    let no_fallback = qv2_build_no_fallback(env.cmd, triple)
+     if no_fallback && !native {
+         if compiler.target_from_triple(triple) is .Some(.X86_64MacOs) && !blood.emit.dev_macx64_experimental_host() {
+             fail HostRefusal { text: "direct dev images are unavailable on Intel macOS (--no-fallback): omit --no-fallback to build with the LLVM backend" }
