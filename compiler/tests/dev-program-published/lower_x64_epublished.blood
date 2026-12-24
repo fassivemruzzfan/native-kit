@@ -1,0 +1,38 @@
+namespace compiler;
+
+pub fn e_combined_proof() -> u8 {
+    provide { std.os.Libc, std.sys.Host } {
+        let p = "case.obj.0"
+        if std.sys.Fs.exists(p) ?? false {
+            let objs: Vec<ObjImage> = []
+            for i in 0u64..4096u64 {
+                let file = "case.obj.$i"
+                if !(std.sys.Fs.exists(file) ?? false) { break }
+                let raw = std.sys.Fs.read_regular_bounded_nofollow(file,67108864u64) ?? return 1u8
+                let obj = blood.codec.unpack_bytes<ObjImage>(raw.view_of()) ?? return 2u8
+                objs.push(move obj)
+            }
+            return blood.emit.e_combined(move objs, "")
+        }
+        let m = e_module()
+        let (tag,glue) = match try e_glue() { .Ok(g) => g, .Err(_) => return 55u8 }
+        let objs: Vec<ObjImage> = []
+        let names: Vec<str> = ["e_math","e_site","e_unwind","e_blame","e_heap","e_empty","e_retain","e_drop","e_park"]
+        for i in 0u32..9u32 {
+            let mod0 = match i {
+                4 => e_nt_construct_rec_module()
+                5 => e_empty_module()
+                6 => e_glue_module("__blood_retain_$tag")
+                7 => e_glue_module("__blood_drop_$tag")
+                8 => e_park_module()
+                _ => m.clone()
+            }
+            let def = if i>=4u32 {0u32} else {i}
+            let sym=names[i.to_u64()].clone()
+            let sites=NativeProgram{owner:sym.clone(),fallback:"provider.blood:38",darwin_provider_edges:true}
+            let img = match try lower_dev_x64(move mod0,def,[AsmSymbol{def,symbol:sym.clone()}],move sites,.X86_64MacOs) { .Ok(image)=>image, .Err(_)=>return 20u8+i.to_u8() }
+            objs.push(move img)
+        }
+        blood.emit.e_combined(move objs,move glue)
+    }
+}

@@ -92,7 +92,7 @@ pub fn worker_end_to_end(root:str,native:bool)->u8{
         if pid==0 || os_window(w,"warm")!=pid || os_window(c,"cold")!=pid{return 85u8}
         let bad=c.clone(); bad.inode=0
         let cmd=std.sys.command(c.path);cmd.cwd="/";cmd.env=.Some([]);cmd.args=["fail"]
-        if !(run_intel_worker_checked(bad,[cmd],1,true) is .Declined("Intel JIT source inode changed")){return 86u8}
+        if !(run_intel_worker_checked(bad,[cmd],1,true) is .Declined("invalid IR: Intel JIT source inode changed")){return 86u8}
         0u8
     }
 }

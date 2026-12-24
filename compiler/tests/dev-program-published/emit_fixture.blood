@@ -1,0 +1,48 @@
+namespace blood.emit;
+priv fn e_readstr(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,67108864u64) ?? return .None
+    (try std.bytes.to_str(bytes.view_of())).ok()
+}
+priv fn e_error(msg: str) -> u8 needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write("e.error",std.bytes.of_str(msg)); 58u8
+}
+pub fn e_combined(move objs: Vec<compiler.ObjImage>, move glue: str) -> u8 needs { std.os.Libc, std.sys.Fs } {
+    let root = e_readstr("e.root") ?? return 30u8
+    let cc = e_readstr("e.cc") ?? return 31u8
+    let active = e_readstr("e.path") ?? return 32u8
+    let units = DevUnits { objects: move objs }
+    let native = Set.new<str>()
+    for obj in units.objects { let _ = native.insert(obj.symbols[0].name.clone()) }
+    dev_crossings(mut units, Map.new<str,()>(), native, Set.new<str>())
+    let helpers: Vec<str> = []
+    if glue != "" { helpers.push(move glue) }
+    for i in 0u64..4096u64 {
+        let f = "helper.$i.ll"
+        if !(std.sys.Fs.exists(f) ?? false) { break }
+        let ir = e_readstr(f) ?? return 33u8
+        helpers.push(move ir)
+    }
+    let rt=compiler.RtInput { target:"x86_64-apple-macosx14.0",arena_capacity_bytes:1048576,unchecked_bounds:false }
+    let src=blood.dev.RuntimeSource {rt,helpers:move helpers,dependencies:[],bridges:[],edges:move units.edges}
+    let p = match try blood.dev_arm64.provision(root,move src,cc,"E+C strict Program proof",1u64) {
+        .Ok(x) => x, .Err(e) => return e_error(blood.dev.fault_text(e))
+    }
+    let pin=dev_intel_pin(p.dir,cc) ?? return 35u8
+    let receipt=dev_arm64_receipt_digest(p.dir) ?? return 36u8
+    let raw=std.sys.Fs.read_regular_bounded_nofollow("${p.dir}/${blood.dev_arm64.DEV_DYLIB}",16777216u64) ?? return 37u8
+    if std.enc.hex_32(std.hash.blake3(raw.view_of())) != receipt {return 38u8}
+    if (try blood.dev_arm64.verify_provider(raw.view_of(),p.exports,.X86_64MacOs)).is_err() {return 39u8}
+    if (try std.sys.Fs.write("e.rpath",std.bytes.of_str(p.dir))).is_err() {return 40u8}
+    let n=units.objects.len()
+    let img=match try blood.dev_arm64.publish_intel_objects(units.objects,p,active) { .Ok(x)=>x,.Err(e)=>return e_error(blood.dev.fault_text(e)) }
+    let meta:Vec<u8> = std.bytes.of_str(receipt)
+    let stream=DevStream { base:"$active.cache",testing:false,path:active.clone(),request:blood.digest("E+C request",meta.view_of()),intel_macho:true }
+    let lock=dev_lock(stream) ?? return 41u8
+    defer std.sys.close_quiet(move lock)
+    let idx=DevIntelIndex {image:img, version:DevVersion{planner_stamp:blood.digest("E+C objects",meta.view_of()), metadata:.Some(blood.digest(DEV_STATIC_DOMAIN,meta.view_of()))}, state:n }
+    if !dev_intel_commit(stream,idx,pin,.Some(meta.clone())) {return 42u8}
+    let (loaded,seal)=dev_intel_open<u64>(stream) ?? return 43u8
+    if loaded.state!=n || seal!=pin || loaded.image.provider_dir()!=p.dir {return 44u8}
+    if (try std.sys.Fs.write("e.digest",meta)).is_err() {return 45u8}
+    0u8
+}
