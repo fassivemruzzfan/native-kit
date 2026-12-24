@@ -41,6 +41,22 @@ selected greets 1 jit
 grep -q ' mode=cold ' stats
 selected greets 1 jit
 grep -q ' mode=warm ' stats
+# A cached strict pass must not bypass the Intel host gate when it is switched off.
+(
+    unset BLOOD_NO_VERDICT_CACHE BLOOD_DEV_CAPTURE BLOOD_DEV_STATS
+    run_cached() {
+        "$BLOOD_COMPILER" --db "$tmp/db" --json test --engine native --exact -k demo.greets >result
+    }
+    run_cached
+    run_cached
+    jq -e '.ok and .cached == 1' result >/dev/null
+    unset BLOOD_EXPERIMENTAL_MACX64_DIRECT
+    if run_cached; then
+        echo 'strict JIT reused a verdict with Intel direct execution disabled' >&2
+        exit 1
+    fi
+    jq -e '.ok == false and .cached == 0 and .refused == 1' result >/dev/null
+)
 cp demo/main.blood original
 sed 's/== "hello from demo/== "hello from fail/' original >demo/main.blood
 selected greets 0 jit
