@@ -178,6 +178,8 @@ case "$1" in
             "compiler/comptime/wire_tests.blood|tagged cell frees its owned fields once and retry fails closed NullPointer" \
             "compiler/comptime/worker_tests.blood|worker one-shot mode" \
             "compiler/llvm/llvm_preamble_tests.blood|Intel Darwin terminal select" \
+            "compiler/llvm/crash_trace_tests.blood|x86 native crash ABI reads live signal frame" \
+            "compiler/llvm/cdylib_trap_abi_tests.blood|Darwin embedded thread-exit hook runs before the thread-locals are freed" \
             "std/rt/futex_tests.blood|rt_futex: live Darwin os_sync_wait_on_address_with_timeout outcomes and wake" \
             "std/sync/atomic_tests.blood|park_u32, wake_one_u32, and wake_all_u32 stress across threads"; do
             file=${spec%%|*}

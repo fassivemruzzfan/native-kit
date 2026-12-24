@@ -1,0 +1,279 @@
+diff --git a/compiler/drive_core/link_policy.blood b/compiler/drive_core/link_policy.blood
+index b45087d..8eb7987 100644
+--- a/compiler/drive_core/link_policy.blood
++++ b/compiler/drive_core/link_policy.blood
+@@ -751,7 +751,7 @@ pub fn link_inputs_safe_for_shared_thinlto(target: Target, inputs: LinkInputs) -
+         if !link_thinlto_lib_dir_safe(is_coff, d) { return false }
+     }
+     for lib in inputs.libs {
+-        if !link_thinlto_lib_entry_safe(lib) { return false }
++        if !link_library_entry_safe(lib) { return false }
+     }
+     let ld_flags = inputs.ld_flags.view_of()
+     let i: u64 = 0u64
+@@ -812,7 +812,7 @@ priv fn link_thinlto_lib_dir_safe(is_coff: bool, d: str) -> bool {
+ /// Whether one `libs` entry (including an `optional=<name>` ELF all-lib entry) renders a safe
+ /// `-l<name>` flag that collides with neither a reserved linker option nor a driver flag that
+ /// consumes the next argument.
+-priv fn link_thinlto_lib_entry_safe(lib: str) -> bool {
++pub fn link_library_entry_safe(lib: str) -> bool {
+     let name = if lib.starts_with("optional=") {
+         let Option.Some(inner) = link_optional_lib_name(lib) else { return false }
+         if inner.starts_with("optional=") { return false }
+diff --git a/compiler/drive_core/workspace/manifest/parse.blood b/compiler/drive_core/workspace/manifest/parse.blood
+index b978646..45034b1 100644
+--- a/compiler/drive_core/workspace/manifest/parse.blood
++++ b/compiler/drive_core/workspace/manifest/parse.blood
+@@ -469,7 +469,7 @@ priv fn pkg_link_strs(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>,
+ /// `ld` or writes or reads a file of its choosing gets through: `-Xclang`, `-fplugin`, `-load`,
+ /// `-fuse-ld`, `@file`, `-MF`, `-Wl,--plugin`, `--allow-undefined-file` and every flag not listed
+ /// are refused.
+-priv fn pkg_link_ok(section: str, field: str, v: str) -> bool {
++pub fn pkg_link_ok(section: str, field: str, v: str) -> bool {
+     if field == "c_flags" {
+         c_flag_allowed(v, false)
+     } else if field == "ld_flags" {
+@@ -554,7 +554,7 @@ priv fn pkg_flag_dir(p: str) -> bool {
+ }
+ 
+ /// One of the system header or library trees a flag may name from outside its package.
+-priv fn pkg_system_dir(p: str) -> bool {
++pub fn pkg_system_dir(p: str) -> bool {
+     for root in ["/usr/include", "/usr/local/include", "/usr/lib", "/usr/local/lib", "/opt/homebrew/include", "/opt/homebrew/lib"] {
+         if p == root || p.starts_with("${root}/") { return true }
+     }
+diff --git a/compiler/emit/emit_ir.blood b/compiler/emit/emit_ir.blood
+index d8169d6..8e26d23 100644
+--- a/compiler/emit/emit_ir.blood
++++ b/compiler/emit/emit_ir.blood
+@@ -1,14 +1,14 @@
+ /// `blood build --emit-ir ENTRY -o DIR`: write every emitted LLVM module as plain text
+ /// (`NNNN-<shard>.ll`) plus any package native C sources (`native/pNNNN/<pkg-rel>` and their
+-/// local headers and embedded resources) beside a `MANIFEST.txt`, a `bootstrap.sh` (and `bootstrap.ps1`
+-/// with the `blood0.res` it embeds when targeting Windows) that links them with clang alone.
++/// local headers, Objective-C imports and embedded resources), a `MANIFEST.txt` and a clang-only
++/// `bootstrap.sh` (plus `bootstrap.ps1` and its embedded `blood0.res` for Windows).
+ namespace blood.emit;
+ 
+ pub struct EmitIrReport { out_dir: str, shards: u64, native_sources: u64 = 0u64 }
+ 
+ /// `MANIFEST.txt`'s clang and cflags compile one object per shard (and any staged native C source)
+-/// it lists, then `blood0` (preserving the last macOS `--target=` flag from `cflags:` so the link
+-/// keeps the exported deployment target even when `MACOSX_DEPLOYMENT_TARGET` is unset), with `sh`,
++/// it lists, then link `blood0` with one literal argument per `native-link-arg:` row, retaining
++/// the macOS deployment pin from `cflags:` even with `MACOSX_DEPLOYMENT_TARGET` unset. Use `sh`,
+ /// `sed` and `xargs`, so a stale `.ll` the run left behind never reaches the link.
+ priv fn emit_ir_bootstrap() -> str {
+     let out = "#!/bin/sh\n# Rebuild blood0 from these NNNN-<shard>.ll (and native C) files: clang alone, no blood.\nset -eu\n"
+@@ -27,7 +27,8 @@ priv fn emit_ir_bootstrap() -> str {
+     out.push("                out=$$(printf '.obj/native-%04d.o' \"$$ni\")\n")
+     out.push("                \"$$CC\" -c $$cur_flags \"$$c\" -o \"$$out\"\n")
+     out.push("                ;;\n        esac\n    done < MANIFEST.txt\n)\n")
+-    out.push("\"$$CC\" $${LINK_TARGET:+\"$$LINK_TARGET\"} -o blood0 .obj/*.o -lm\necho \"bootstrap: linked blood0 from $$(ls .obj/*.o | wc -l) objects\"\n")
++    out.push("set -- .obj/*.o\nwhile IFS= read -r line || [ -n \"$$line\" ]; do\n    case \"$$line\" in\n        \"native-link-arg: \"*) set -- \"$$@\" \"$${line#native-link-arg: }\" ;;\n    esac\ndone < MANIFEST.txt\n")
++    out.push("\"$$CC\" $${LINK_TARGET:+\"$$LINK_TARGET\"} -o blood0 \"$$@\" -lm\necho \"bootstrap: linked blood0 from $$(ls .obj/*.o | wc -l) objects\"\n")
+     out
+ }
+ 
+@@ -183,8 +184,47 @@ pub fn emit_ir_bootstrap_ps1(target: str) -> str {
+     out
+ }
+ 
++/// Portable macOS seed exports use only the destination SDK and declared system link
++/// dependencies. Reject binary inputs or local library search directories rather than writing
++/// an apparently standalone script that still relies on the exporter's checkout. Per-package
++/// C sources and their header roots are staged separately by the native collector.
++priv fn emit_ir_macos_link_manifest(target: str, inputs: blood.drive_core.LinkInputs) -> str fails { EmitFault } {
++    let .Some(pt) = cc_target_resolved(target) else { return "" }
++    if !(pt.os() is compiler.TargetOsKind.MacOs) { return "" }
++    if inputs.native_objs.len() > 0u64 {
++        fail EmitFault.BodyGap { item: "native_objs", reason: "standalone macOS IR cannot stage prebuilt native objects" }
++    }
++    for dir in inputs.lib_dirs {
++        if !blood.drive_core.pkg_system_dir(dir) || !blood.drive_core.pkg_link_ok("macos", "ld_flags", "-L$dir") {
++            fail EmitFault.BodyGap { item: "lib_dirs", reason: "standalone macOS IR cannot stage library directory: $dir" }
++        }
++    }
++    for name in inputs.libs {
++        if !blood.drive_core.pkg_link_ok("macos", "libs", name) || !blood.drive_core.link_library_entry_safe(name) {
++            fail EmitFault.BodyGap { item: "libs", reason: "refused macOS library name: $name" }
++        }
++    }
++    for name in inputs.frameworks {
++        if !blood.drive_core.pkg_link_ok("macos", "frameworks", name) {
++            fail EmitFault.BodyGap { item: "frameworks", reason: "refused macOS framework name: $name" }
++        }
++    }
++    for arg in inputs.ld_flags {
++        // The manifest also admits two operand-free Wasm switches; neither links on macOS.
++        if arg == "--export-memory" || arg == "--allow-undefined" || !blood.drive_core.pkg_link_ok("macos", "ld_flags", arg)
++            || (arg.starts_with("-L") && !blood.drive_core.pkg_system_dir(arg[2u64..arg.len]))
++        {
++            fail EmitFault.BodyGap { item: "ld_flags", reason: "refused non-portable macOS link flag: $arg" }
++        }
++    }
++    let out = ""
++    for arg in blood.drive_core.link_plan_args(inputs) { out.push("native-link-arg: $arg\n") }
++    out
++}
++
+ priv fn emit_ir_files(mut disk: blood.drive_core.Disk, out_dir: str, target: str, cc: CcIdentity, link: NativeLinkSpec, mut man: str, units: Vec<EmittedUnit>) -> EmitIrReport needs { std.os.Libc } fails { EmitFault } {
+     // Validate flags, unit uniqueness, and every native input in memory before touching `out_dir`.
++    let link_man = emit_ir_macos_link_manifest(target, link.inputs)?
+     let plan = emit_ir_prepare_native(mut disk, link)?
+     let by_name = Map.new<str, u64>()
+     for i in 0..units.len() {
+@@ -230,6 +270,7 @@ priv fn emit_ir_files(mut disk: blood.drive_core.Disk, out_dir: str, target: str
+     for name in blood.drive_core.disk_names(mut disk, out_dir, ".ll") { if name.len >= 8 && name.ends_with(".ll") && name.byte(4) == '-' && for i in 0..4 { if !(name.byte(i) >= '0' && name.byte(i) <= '9') { break false } } else { true } { blood.drive_core.disk_remove(mut disk, "$out_dir/$name") } }
+     emit_ir_write_native(mut disk, out_dir, collected.files)?
+     man.push(native_man)
++    man.push(link_man)
+     for k in 0..names.len() {
+         let .Some(ui) = by_name.lookup(names[k]) else { continue }
+         let u = units[ui]
+diff --git a/compiler/emit/emit_ir/splice.blood b/compiler/emit/emit_ir/splice.blood
+index 5eaf15f..520a7f6 100644
+--- a/compiler/emit/emit_ir/splice.blood
++++ b/compiler/emit/emit_ir/splice.blood
+@@ -1,5 +1,5 @@
+ /// C/C++ language detection, phase-2 line unsplicing (including C++ raw-string preservation),
+-/// comment and directive scanning, and local `#include`/`#embed` extraction for `--emit-ir`.
++/// comment and directive scanning, and local `#include`/`#import`/`#embed` extraction for `--emit-ir`.
+ namespace blood.emit;
+ 
+ @derive(Copy)
+@@ -38,7 +38,7 @@ priv struct CppUnspliceState {
+     priv delim_esc: bool
+     priv in_pp_num: bool
+     priv id_start: u64
+-    // 0: start of logical line, 1: after `#`, 2: directive kw, 3: after `#include`/`#embed`, 4: body.
++    // 0: start of logical line, 1: after `#`, 2: directive kw, 3: after `#include`/`#import`/`#embed`, 4: body.
+     priv line_state: u8
+     priv kw_start: u64
+ }
+@@ -129,7 +129,7 @@ priv fn emit_is_cpp_raw_prefix(bytes: [u8], lo: u64, hi: u64) -> bool {
+ 
+ priv fn emit_ir_is_include_kw(bytes: [u8], lo: u64, hi: u64) -> bool {
+     let sl = bytes[lo..hi]
+-    std.bytes.eq(sl, b"include") || std.bytes.eq(sl, b"embed")
++    std.bytes.eq(sl, b"include") || std.bytes.eq(sl, b"import") || std.bytes.eq(sl, b"embed")
+ }
+ 
+ priv fn emit_ir_is_cpp_raw_prefix_out(bytes: [u8], mut st: CppUnspliceState, lo: u64) -> bool {
+@@ -653,7 +653,7 @@ priv fn emit_ir_scan_local_inputs(bytes: [u8], allow_raw: bool) -> Vec<NativeInp
+                 if !(guard_state is .Active) { guard_state = GuardState.Invalid }
+                 pos = emit_ir_skip_to_eol(bytes, kw_end, n, allow_raw)
+             }
+-        } else if std.bytes.eq(kw, b"include") || std.bytes.eq(kw, b"embed") {
++        } else if emit_ir_is_include_kw(bytes, dp, kw_end) {
+             if !(guard_state is .Active) { guard_state = GuardState.Invalid }
+             let is_res = std.bytes.eq(kw, b"embed")
+             let (hit, next_pos) = emit_ir_scan_include_target(bytes, kw_end, n, is_res, allow_raw)
+@@ -679,7 +679,7 @@ priv fn emit_ir_scan_local_inputs(bytes: [u8], allow_raw: bool) -> Vec<NativeInp
+ 
+ /// Keep literal paths intact so the staging pass can resolve `..` against the owning root.
+ /// Applies C/C++ phase-2 line splices, tracks comments/literals across the entire file, preserves
+-/// `#include`/`#embed` header-name tokens verbatim, and tracks `#if`/`#ifdef`/`#ifndef` nesting
++/// `#include`/`#import`/`#embed` header-name tokens verbatim, and tracks `#if`/`#ifdef`/`#ifndef` nesting
+ /// (exempting a leading `#ifndef GUARD` / `#define GUARD` only once confirmed to wrap the whole
+ /// file without an outer `#else`/`#elif` or trailing non-comment tokens).
+ priv fn emit_ir_local_inputs(bytes: [u8], allow_raw: bool) -> Vec<NativeInput> {
+diff --git a/compiler/emit/emit_ir_macos_bundle_tests.blood b/compiler/emit/emit_ir_macos_bundle_tests.blood
+new file mode 100644
+index 0000000..4932ecc
+--- /dev/null
++++ b/compiler/emit/emit_ir_macos_bundle_tests.blood
+@@ -0,0 +1,93 @@
++namespace blood.emit;
++
++// This fixture has both Objective-C imports and C includes, two headers named
++// detail.h, and a system framework which must be supplied by the consumer SDK.
++test "emit_ir: bundle transfer: Darwin Objective-C import closure stays package-relative and selective" {
++    provide { std.os.Libc } {
++        let disk = blood.drive_core.mem_files()
++        let put: Vec<(str, str)> = [
++            ("pkg/package.blood", "Package { name: \"bridge\" }\n"),
++            ("pkg/objc/bridge.m", "#import \"private/host.h\"\n#import <KitFixture/KitFixture.h>\n#import <Foundation/Foundation.h>\n"),
++            ("pkg/objc/private/host.h", "#pragma once\n# import \"detail.h\"\n"),
++            ("pkg/objc/private/detail.h", "#define PRIVATE_DETAIL 10\n"),
++            ("pkg/api/KitFixture/KitFixture.h", "#pragma once\n#include \"detail.h\"\n"),
++            ("pkg/api/KitFixture/detail.h", "#define PUBLIC_DETAIL 20\n"),
++            ("pkg/objc/private/unreferenced.h", "#error should not be exported\n"),
++            ("pkg/objc/notes.txt", "not an input\n"),
++            ("pkg/objc/Foundation/Foundation.h", "#error angle imports must not search siblings\n"),
++        ]
++        for (path, contents) in put { blood.drive_core.disk_replace(mut disk, path, std.bytes.of_str(contents))? }
++        let target = "x86_64-apple-darwin"
++        let cc = CcIdentity { version: "clang", target: target.clone(), flags: ["--target=x86_64-apple-macosx14.0"] }
++        let spec = NativeLinkSpec {
++            c_sources: ["pkg/objc/bridge.m"], include_dirs: ["pkg/api"],
++            c_flags: ["-fobjc-arc"], inputs: blood.drive_core.LinkInputs { libs: ["z"], frameworks: ["Foundation", "AppKit"] },
++        }
++        let man = "target: $target\n"
++        let rep = emit_ir_files(mut disk, "out", target, cc, spec, mut man, [])?
++        assert rep.native_sources == 1u64
++        for (path, value) in [
++            ("out/native/p0000/objc/private/detail.h", "#define PRIVATE_DETAIL 10\n"),
++            ("out/native/inc-0000/KitFixture/detail.h", "#define PUBLIC_DETAIL 20\n"),
++        ] {
++            let part = blood.drive_core.disk_read(mut disk, path)?
++            assert std.bytes.to_str(part.view_of())? == value
++        }
++        assert emit_ir_disk_has(mut disk, "out/native/p0000/objc/private/host.h")?
++        assert emit_ir_disk_has(mut disk, "out/native/inc-0000/KitFixture/KitFixture.h")?
++        for p in ["private/unreferenced.h", "notes.txt", "Foundation/Foundation.h"] {
++            assert !emit_ir_disk_has(mut disk, "out/native/p0000/objc/$p")?
++        }
++        assert man.contains("-Inative/inc-0000")
++        assert man.contains("native-src: native/p0000/objc/bridge.m ")
++        assert man.contains("native-link-arg: -lz\nnative-link-arg: -framework\nnative-link-arg: Foundation\nnative-link-arg: -framework\nnative-link-arg: AppKit\n")
++        let m = blood.drive_core.disk_read(mut disk, "out/MANIFEST.txt")?
++        assert std.bytes.to_str(m.view_of())? == man
++    }
++}
++
++test "emit_ir: bundle transfer: macOS link-only packages preserve ordered libraries and frameworks" {
++    provide { std.os.Libc } {
++        let disk = blood.drive_core.mem_files()
++        let target = "x86_64-apple-darwin"
++        let cc = CcIdentity { version: "clang", target: target.clone(), flags: ["--target=x86_64-apple-macosx14.0"] }
++        let spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["z"], frameworks: ["Foundation", "AppKit"] } }
++        let man = "target: $target\n"
++        let rep = emit_ir_files(mut disk, "out", target, cc, spec, mut man, [])?
++        assert rep.native_sources == 0u64 && !man.contains("native-src:")
++        assert man.contains("native-link-arg: -lz\nnative-link-arg: -framework\nnative-link-arg: Foundation\nnative-link-arg: -framework\nnative-link-arg: AppKit\n")
++        let script = blood.drive_core.disk_read(mut disk, "out/bootstrap.sh")?
++        assert std.bytes.to_str(script.view_of())?.contains("native-link-arg: ")
++        let empty = blood.drive_core.LinkInputs {}
++        assert emit_ir_macos_link_manifest(target, empty.clone())? == ""
++        assert emit_ir_macos_link_manifest("x86_64-unknown-linux-gnu", empty)? == ""
++    }
++}
++
++test "emit_ir: bundle transfer: nonportable Darwin library inputs are refused before publishing a bundle" {
++    provide { std.os.Libc } {
++        let target = "x86_64-apple-darwin"
++        let cc = CcIdentity { version: "clang", target: target.clone(), flags: [] }
++        for inputs in [
++            blood.drive_core.LinkInputs { frameworks: ["Foundation\nAppKit"] },
++            blood.drive_core.LinkInputs { native_objs: ["intermediate/cache.o"] },
++            blood.drive_core.LinkInputs { lib_dirs: ["vendor/lib"] },
++            blood.drive_core.LinkInputs { ld_flags: ["-Lvendor/lib"] },
++            blood.drive_core.LinkInputs { ld_flags: ["--export-memory"] },
++            blood.drive_core.LinkInputs { ld_flags: ["--allow-undefined"] },
++        ] {
++            let disk = blood.drive_core.mem_files()
++            let man = ""
++            let refused = try {
++                let _ = emit_ir_files(mut disk, "out", target, cc.clone(), NativeLinkSpec { inputs: inputs.clone() }, mut man, [])?
++                false
++            } catch {
++                EmitFault.BodyGap { .. } => true
++                other => fail other
++            }
++            assert refused
++            assert !emit_ir_disk_has(mut disk, "out/MANIFEST.txt")?
++            assert !emit_ir_disk_has(mut disk, "out/bootstrap.sh")?
++        }
++    }
++}

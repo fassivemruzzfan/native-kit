@@ -1,0 +1,219 @@
+diff --git a/compiler/llvm/crash_trace_tests.blood b/compiler/llvm/crash_trace_tests.blood
+index 33cba62..f42b56e 100644
+--- a/compiler/llvm/crash_trace_tests.blood
++++ b/compiler/llvm/crash_trace_tests.blood
+@@ -46,6 +46,97 @@ test "crash_target_layout matches exact POSIX stack_t, sigaction, and ucontext_t
+     assert lx.sa_handler_off == 0 && la.sa_handler_off == 0 && ma.sa_handler_off == 0 && mx.sa_handler_off == 0
+ }
+ 
++/// Compile the production register reader, not a copy of its formulas. A benign SIGUSR1
++/// delivers a genuine kernel signal frame on an alternate stack. The C observer verifies
++/// the reader's values against this host's headers, then exits before the usual fatal
++/// reporting/re-raise path. Cross-compiling an object alone cannot satisfy this test.
++test "x86 native crash ABI reads live signal frame registers as the host SDK reports" {
++    let host = blood.drive_core.physical_host_target()
++    let target = host.llvm_target()
++    if !(target is .X86_64MacOs | .X86_64Linux) { return }
++    let layout = crash_target_layout(target)
++    let sj = target_setjmp_abi(target)
++    assert sj.jmp_buf_ty == "[256 x i8]" && sj.jmp_buf_align == 16
++    let ir = "target triple = \"${host.triple()}\"\n@__blood_in_crash = private global i32 0, align 4\n"
++    ir.push("declare void @__blood_unwind_write(i32, i64, i64, i64, i64, i64)\ndeclare void @blood_restore_abnormal_exit_async()\ndeclare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\ndeclare i32 @sigprocmask(i32, ptr, ptr)\ndeclare i32 @raise(i32)\ndeclare void @_exit(i32) noreturn\n")
++    let c = """
++#define _GNU_SOURCE
++#define _DARWIN_C_SOURCE
++#include <pthread.h>
++#include <setjmp.h>
++#include <signal.h>
++#include <stdatomic.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/ucontext.h>
++#include <unistd.h>
++#if !defined(__x86_64__)
++#error native x86_64 harness required
++#endif
++#define VERIFY(x) _Static_assert((x), #x)
++VERIFY(ATOMIC_POINTER_LOCK_FREE == 2);
++VERIFY(sizeof(jmp_buf) <= 256 && _Alignof(jmp_buf) <= 16);
++VERIFY(sizeof(stack_t) == 24 && offsetof(stack_t, ss_sp) == 0);
++VERIFY(sizeof(struct sigaction) == ${layout.sa_size});
++VERIFY(offsetof(struct sigaction, sa_handler) == ${layout.sa_handler_off});
++VERIFY(offsetof(struct sigaction, sa_flags) == ${layout.sa_flags_off});
++VERIFY((unsigned)(SA_ONSTACK | SA_SIGINFO | SA_RESETHAND) == (unsigned)${layout.sa_flags});
++VERIFY(offsetof(stack_t, ss_size) == ${layout.st_size_off});
++VERIFY(offsetof(stack_t, ss_flags) == ${layout.st_flags_off});
++VERIFY(offsetof(siginfo_t, si_addr) == ${layout.si_addr_off});
++VERIFY(SS_DISABLE == ${layout.ss_disable} && SIG_UNBLOCK == ${layout.sig_unblock});
++#ifdef __APPLE__
++VERIFY(sizeof(pthread_key_t) == 8);
++#define FP(u) ((u)->uc_mcontext->__ss.__rbp)
++#define SP(u) ((u)->uc_mcontext->__ss.__rsp)
++#define PC(u) ((u)->uc_mcontext->__ss.__rip)
++#else
++#define FP(u) ((uintptr_t)((u)->uc_mcontext.gregs[REG_RBP]))
++#define SP(u) ((uintptr_t)((u)->uc_mcontext.gregs[REG_RSP]))
++#define PC(u) ((uintptr_t)((u)->uc_mcontext.gregs[REG_RIP]))
++#endif
++
++extern void __blood_crash_handler(int, siginfo_t *, void *);
++static _Atomic(ucontext_t *) active;
++static unsigned char alternate[65536];
++static void observe(int signo, siginfo_t *info, void *context) {
++    volatile unsigned char marker;
++    uintptr_t m = (uintptr_t)&marker, start = (uintptr_t)(void *)alternate;
++    if (m < start || m >= start + sizeof(alternate)) _exit(11);
++    atomic_store_explicit(&active, (ucontext_t *)context, memory_order_relaxed);
++    __blood_crash_handler(signo, info, context);
++    _exit(12);
++}
++void __blood_unwind_write(int signo, uintptr_t addr, uintptr_t pc, uintptr_t fp,
++                          uintptr_t sp, uintptr_t leaf) {
++    (void)addr; (void)leaf;
++    ucontext_t *u = atomic_load_explicit(&active, memory_order_relaxed);
++    if (signo != SIGUSR1 || !u || !pc || !sp) _exit(13);
++    _exit(pc == PC(u) && fp == FP(u) && sp == SP(u) ? 0 : 14);
++}
++void blood_restore_abnormal_exit_async(void) { _exit(15); }
++int main(void) {
++    stack_t ss = {0}; ss.ss_sp = alternate; ss.ss_size = sizeof(alternate);
++    struct sigaction sa = {0}; sa.sa_sigaction = observe; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
++    sigset_t one;
++    if (sigemptyset(&sa.sa_mask) || sigemptyset(&one) || sigaddset(&one, SIGUSR1) ||
++        sigaltstack(&ss, NULL) || sigaction(SIGUSR1, &sa, NULL) ||
++        pthread_sigmask(SIG_UNBLOCK, &one, NULL)) return 16;
++    (void)raise(SIGUSR1);
++    return 17;
++}
++"""
++    push_crash_handler(mut ir, "", layout)
++    provide { std.os.Libc } {
++        let dir = std.os.temp_dir("/tmp", "blood-x86-native-signal-abi")?
++        shard_test_write("$dir/reader.ll", ir)?
++        shard_test_write("$dir/oracle.c", c)?
++        let got = crash_test_run("set -eu; cd \"$$1\"; clang -std=c11 -O2 -Werror -Wno-override-module -pthread -fno-omit-frame-pointer oracle.c reader.ll -o oracle; ./oracle", dir.clone())?
++        std.os.remove_all(dir)?
++        assert got.status is std.sys.Exit.Code { code: 0 }
++    }
++}
++
+ priv fn crash_layouts_eq(a: CrashTargetLayout, b: CrashTargetLayout) -> bool {
+     a.sigbus == b.sigbus && a.sig_unblock == b.sig_unblock && a.sa_size == b.sa_size
+         && a.sa_handler_off == b.sa_handler_off && a.sa_flags_off == b.sa_flags_off && a.sa_flags == b.sa_flags
+@@ -207,7 +298,10 @@ priv fn crash_driver_ir() -> str {
+     out.push("define i64 @nonleaf_segv(ptr %p, i32 %flag) noinline #0 {\nentry:\n  %c = icmp eq i32 %flag, 99\n  br i1 %c, label %never, label %boom\nnever:\n  %z = call i32 @raise(i32 0)\n  ret i64 0\nboom:\n  %v = load volatile i64, ptr %p, align 8\n  ret i64 %v\n}\n")
+     out.push("define i64 @mid_segv(ptr %p) noinline #0 {\nentry:\n  %v = notail call i64 @nonleaf_segv(ptr %p, i32 0)\n  %r = add i64 %v, 1\n  ret i64 %r\n}\n")
+     out.push("define i64 @outer_segv(ptr %p) noinline #0 {\nentry:\n  %v = notail call i64 @mid_segv(ptr %p)\n  %r = add i64 %v, 1\n  ret i64 %r\n}\n")
+-    out.push("define i64 @do_abrt() noinline #0 {\nentry:\n  %r = call i32 @raise(i32 6)\n  %x = sext i32 %r to i64\n  ret i64 %x\n}\n")
++    // libc's raise need not preserve a frame chain. A no-tail frame above it keeps the two
++    // Blood fixture frames independently observable even when libc omits its own frames.
++    out.push("define i32 @c_raise_bridge(i32 %s) noinline #0 {\nentry:\n  %r = notail call i32 @raise(i32 %s)\n  ret i32 %r\n}\n")
++    out.push("define i64 @do_abrt() noinline #0 {\nentry:\n  %r = notail call i32 @c_raise_bridge(i32 6)\n  %x = sext i32 %r to i64\n  ret i64 %x\n}\n")
+     out.push("define i64 @outer_abrt() noinline #0 {\nentry:\n  %v = notail call i64 @do_abrt()\n  %r = add i64 %v, 1\n  ret i64 %r\n}\n")
+     out.push("define i64 @do_trap_inst() noinline #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n")
+     out.push("define i64 @outer_trap_inst() noinline #0 {\nentry:\n  %v = notail call i64 @do_trap_inst()\n  %r = add i64 %v, 1\n  ret i64 %r\n}\n")
+@@ -229,8 +323,9 @@ priv fn crash_driver_ir() -> str {
+ test "live crash unwinder compiles Linux and macOS rt.ll and prints multi-frame FP traces across crash modes" {
+     provide { std.os.Libc } {
+         let dir = std.os.temp_dir("/tmp", "blood-crash-proof")?
+-        let is_linux = std.os.linux()
+-        let host_target: str = if is_linux { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
++        let host_target = ir_judge_host_target()
++        // LLVM lowers llvm.trap to UD2 on x86 (including Intel macOS) and BRK on AArch64.
++        let is_x86 = host_target.starts_with("x86_64-")
+         shard_test_write("$dir/rt_lx.ll", unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
+         shard_test_write("$dir/rt_ma.ll", unit_rt_ir(RtInput { target: "aarch64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
+         shard_test_write("$dir/rt_host.ll", unit_rt_ir(RtInput { target: host_target, arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
+@@ -255,9 +350,9 @@ test "live crash unwinder compiles Linux and macOS rt.ll and prints multi-frame
+         assert m3.stderr.contains("do_abrt (0x") && m3.stderr.contains("outer_abrt (0x")
+ 
+         let m4 = crash_test_run("\"$$1/crash_bin\" 4", dir.clone())?
+-        let trap_sig: u8 = if is_linux { 4 } else { 5 }
++        let trap_sig: u8 = if is_x86 { 4 } else { 5 }
+         let trap_code: u8 = 128 + trap_sig
+-        let trap_hdr: str = if is_linux { "blood crash: SIGILL (signal 4)" } else { "blood crash: SIGTRAP (signal 5)" }
++        let trap_hdr: str = if is_x86 { "blood crash: SIGILL (signal 4)" } else { "blood crash: SIGTRAP (signal 5)" }
+         assert m4.status is std.sys.Exit.Code { code } && code == trap_code || m4.status is std.sys.Exit.Signal { number } && number == trap_sig
+         assert m4.stderr.contains(trap_hdr)
+         assert m4.stderr.contains("  #0 do_trap_inst (0x") && m4.stderr.contains("  #1 outer_trap_inst (0x")
+@@ -307,9 +402,7 @@ test "demand-mapped per-thread sigaltstacks stay distinct, catch worker stack ov
+     assert lx_tinit.contains("%asp = inttoptr i64 %asp_i to ptr")
+     assert lx_tinit.contains("call i32 @sigaltstack(ptr %ss, ptr null)")
+ 
+-    let is_linux = std.os.linux()
+-    let host_ir: str = if is_linux { lx_ir.clone() } else { ma_ir.clone() }
+-    let host_obj: str = if is_linux { "lx.o" } else { "ma.o" }
++    let host_ir = unit_rt_ir(RtInput { target: ir_judge_host_target(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
+     let host_tinit = extract_ir_fn(host_ir, "define hidden void @__blood_rt_thread_init()")
+     let fail_tinit = std.text.replace(host_tinit, "call i64 @mmap", "call i64 @test_mmap")
+     let fail_ir = std.text.replace(host_ir, host_tinit, fail_tinit)
+@@ -317,6 +410,7 @@ test "demand-mapped per-thread sigaltstacks stay distinct, catch worker stack ov
+     provide { std.os.Libc } {
+         let cc = ir_judge_cc(); assert cc != ""
+         let dir = std.os.temp_dir("/tmp", "blood-tls-altstack")?
++        shard_test_write("$dir/rt_host.ll", host_ir)?
+         shard_test_write("$dir/rt_fail.ll", fail_ir)?
+         shard_test_write("$dir/lx.ll", lx_ir)?
+         shard_test_write("$dir/la.ll", la_ir)?
+@@ -363,7 +457,7 @@ test "demand-mapped per-thread sigaltstacks stay distinct, catch worker stack ov
+         drv.push("  if ((g_fl[1] & SS_DISABLE) || (g_fl[2] & SS_DISABLE)) return 3;\n")
+         drv.push("  printf(\"ALT_DISTINCT_OK\\n\"); return 0;\n}\n")
+         shard_test_write("$dir/drv.c", drv)?
+-        let bld = crash_test_run("set -eu; cd \"$$1\"; \"$cc\" -Wno-override-module -O2 -target x86_64-unknown-linux-gnu -c lx.ll -o lx.o; \"$cc\" -Wno-override-module -O2 -target aarch64-unknown-linux-gnu -c la.ll -o la.o; \"$cc\" -Wno-override-module -O2 -target aarch64-apple-darwin -c ma.ll -o ma.o; \"$cc\" -Wno-override-module -O2 -target x86_64-apple-darwin -c mx.ll -o mx.o; \"$cc\" -Wno-override-module -O2 -target x86_64-pc-windows-msvc -c wi.ll -o wi.o; \"$cc\" -Wno-override-module -O2 -fPIC -target x86_64-unknown-linux-gnu -c lib.ll -o lib.o; \"$cc\" -Wno-override-module -O2 -c rt_fail.ll -o rt_fail.o; \"$cc\" -O2 -fno-omit-frame-pointer -pthread drv.c $host_obj -o run; \"$cc\" -O2 -fno-omit-frame-pointer -pthread drv.c rt_fail.o -o run_fail", dir.clone())?
++        let bld = crash_test_run("set -eu; cd \"$$1\"; \"$cc\" -Wno-override-module -O2 -target x86_64-unknown-linux-gnu -c lx.ll -o lx.o; \"$cc\" -Wno-override-module -O2 -target aarch64-unknown-linux-gnu -c la.ll -o la.o; \"$cc\" -Wno-override-module -O2 -target aarch64-apple-darwin -c ma.ll -o ma.o; \"$cc\" -Wno-override-module -O2 -target x86_64-apple-darwin -c mx.ll -o mx.o; \"$cc\" -Wno-override-module -O2 -target x86_64-pc-windows-msvc -c wi.ll -o wi.o; \"$cc\" -Wno-override-module -O2 -fPIC -target x86_64-unknown-linux-gnu -c lib.ll -o lib.o; \"$cc\" -Wno-override-module -O2 -c rt_fail.ll -o rt_fail.o; \"$cc\" -Wno-override-module -O2 -c rt_host.ll -o rt_host.o; \"$cc\" -O2 -fno-omit-frame-pointer -pthread drv.c rt_host.o -o run; \"$cc\" -O2 -fno-omit-frame-pointer -pthread drv.c rt_fail.o -o run_fail", dir.clone())?
+         assert bld.status is std.sys.Exit.Code { code: 0 }
+         let dist = crash_test_run("\"$$1/run\"", dir.clone())?
+         assert dist.status is std.sys.Exit.Code { code: 0 } && dist.stdout.contains("ALT_DISTINCT_OK")
+@@ -386,8 +480,7 @@ test "demand-mapped per-thread sigaltstacks stay distinct, catch worker stack ov
+ test "B8.2: crash handler unblocks masked signal before raise and unwind writer preserves errno" {
+     provide { std.os.Libc } {
+         let dir = std.os.temp_dir("/tmp", "blood-b82-crash")?
+-        let is_linux = std.os.linux()
+-        let host_target: str = if is_linux { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
++        let host_target = ir_judge_host_target()
+         shard_test_write("$dir/rt_host.ll", unit_rt_ir(RtInput { target: host_target, arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
+         let c_drv = "#include <errno.h>\n#include <signal.h>\n#include <stdint.h>\n#include <string.h>\n#include <unistd.h>\nextern void __blood_unwind_write(int32_t signo, int64_t addr, int64_t pc, int64_t fp, int64_t sp, int64_t leaf);\nextern void __blood_crash_handler(int32_t signo, void *info, void *uc);\nint main(int argc, char **argv) {\n  if (argc > 1 && argv[1][0] == 'e') {\n    close(2);\n    errno = 77;\n    __blood_unwind_write(11, 0, 0x10000, 0, 0, 0);\n    return errno == 77 ? 0 : 9;\n  }\n  signal(SIGABRT, SIG_DFL);\n  sigset_t set; sigemptyset(&set); sigaddset(&set, SIGABRT);\n  sigprocmask(SIG_BLOCK, &set, NULL);\n  __blood_crash_handler(SIGABRT, NULL, NULL);\n  return 42;\n}\n"
+         shard_test_write("$dir/drv.c", c_drv)?
+@@ -405,8 +498,7 @@ test "B8.2: crash handler unblocks masked signal before raise and unwind writer
+ test "bounds trap reports index and len, trims #<12hex> blame, prints file:line located sites, demangles blood$ frames, and falls back to hex when stripped" {
+     provide { std.os.Libc } {
+         let dir = std.os.temp_dir("/tmp", "blood-traps-proof")?
+-        let is_linux = std.os.linux()
+-        let host_target: str = if is_linux { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
++        let host_target = ir_judge_host_target()
+         shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: host_target, arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
+         let drv: str = "declare hidden void @__blood_trap_bounds(ptr, i64, i64) cold noreturn noinline nounwind\n"
+         drv.push("declare hidden void @__blood_trap_integer_overflow(ptr) cold noreturn noinline nounwind\n")
+@@ -532,8 +624,7 @@ test "A17-P1-5: sigaltstack failure unmaps without marking ready and transient w
+     assert lx_ir.contains("call i32 @pthread_setspecific(i32 %key, ptr %asp)")
+     assert ma_ir.contains("call i32 @pthread_setspecific(i64 %key, ptr %asp)")
+ 
+-    let is_linux = std.os.linux()
+-    let host_ir: str = if is_linux { lx_ir } else { ma_ir }
++    let host_ir = unit_rt_ir(RtInput { target: ir_judge_host_target(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
+     let host_tinit = extract_ir_fn(host_ir, "define hidden void @__blood_rt_thread_init()")
+     assert host_tinit.contains("%alt_ok = icmp eq i32 %alt_rc, 0")
+     assert host_tinit.contains("alt_fail:\n  %unm_rc = call i32 @munmap(i64 %asp_i, i64 65536)")
+diff --git a/compiler/llvm/llvm_ir_verifier_tests.blood b/compiler/llvm/llvm_ir_verifier_tests.blood
+index 720ec5d..b35d93c 100644
+--- a/compiler/llvm/llvm_ir_verifier_tests.blood
++++ b/compiler/llvm/llvm_ir_verifier_tests.blood
+@@ -56,15 +56,10 @@ pub fn ir_judge_null_out() -> str {
+     if std.os.target_os() == 2u8 { "NUL" } else { "/dev/null" }
+ }
+ 
+-/// Host target triple for IR judge tests.
++/// Triple of the process that will actually run a native judge fixture. Do not infer its
++/// architecture from its OS or honor a cross-build target override.
+ pub fn ir_judge_host_target() -> str {
+-    if std.os.target_os() == 2u8 {
+-        "x86_64-pc-windows-msvc"
+-    } else if std.os.linux() {
+-        "x86_64-unknown-linux-gnu"
+-    } else {
+-        "aarch64-apple-darwin"
+-    }
++    blood.drive_core.physical_host_target().triple()
+ }
+ 
+ pub fn ir_judge_cc() -> str needs { std.os.Libc } {

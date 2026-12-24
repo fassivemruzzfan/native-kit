@@ -156,6 +156,8 @@ jobs:
           ffmpeg -version
       - name: Run native compiler ABI, file metadata and synchronization probes
         run: bash compiler/test-native-abi.sh
+      - name: Build and execute a relocated portable SDK IR bundle
+        run: python3 compiler/test-portable-ir.py --blood "$BLOOD" --clang "$(xcrun --find clang)" --kit . --native-execute
       - name: Run complete upstream native-kit build, test and package gates
         run: |
           set -euo pipefail

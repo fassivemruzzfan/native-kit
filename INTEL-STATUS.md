@@ -12,9 +12,11 @@ on genuine x86_64 macOS 14.0+.
 | Native-kit source check and lint | Seed query-v2 check passed all seven packages, 39 definitions and no diagnostics; lint passed 0 findings. The unpatched 0.0.22 seed did not recognize the ARC exception flag; the compatibility check omitted it only in a temporary manifest, and the port changes the compiler to permit that exact safe flag. |
 | Compiler target floor, synchronization/ABI regressions | Focused Blood tests and native Linux ABI/filesystem/threading fixture passed; Intel-only runtime behavior requires actual native execution |
 | Trap metadata relocation repair | Unpatched seed's 31-shard ABI fixture failed Mach-O assembly; fixed templates assembled all 31 and linked together with platform imports unresolved. Same repair in 36-shard native-kit CLI IR assembled all 36 at the 14.0 target; this does not replace the rebuilt compiler or complete Apple-linked SDK. |
+| Intel crash context / terminal ABI | Real Linux native signal-frame and six-mode crash fixtures passed; cross-emitted Intel Darwin handler register reads match Apple SDK x86_64 layouts. Native Darwin execution remains a gate. |
+| Portable IR bundle | Five patched-source Linux tests passed, including actual disk-backed exports: relocated 12 ObjC sources + 2 headers byte-identical, all 36 IR shards, exact 23 native link arguments (zlib + 11 framework pairs). Independent strict synthetic Intel Mach-O link accepted relocated framework fixture; actual Apple link/run is a CI gate. |
 | Sonoma audit | Synthetic real x86_64 Mach-O fixture controls passed, including wrong platform/arch, missing or mismatched providers, and final SDK provenance |
 | Installer | Six unit controls passed. Requires native Intel and official tested package for end-to-end installation. |
-| Local full compiler self-build | Linux cloud host has 9.7 GiB RAM and no swap; full seed source build exited 137. Public CI uses a 16 GiB Linux host. |
+| Local full compiler self-build | Linux cloud host has 9.7 GiB RAM and no swap; full seed source build exited 137. Separate allocator-controlled retry received SIGKILL without diagnostic; cause cannot be identified from exit alone. Public CI uses a 16 GiB Linux host. |
 
 ## Real runtime gates
 
