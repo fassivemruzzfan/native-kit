@@ -1,0 +1,37 @@
+namespace compiler;
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let mode = std.sys.Env.arg(0u64) ?? return 90u8
+        let path = std.sys.Env.arg(1u64) ?? return 90u8
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, blood.dev.INTEL_SNAPSHOT_LIMIT) ?? return 91u8
+        let digest = std.enc.hex_32(std.hash.blake3(data.view_of()))
+        match blood.dev.intel_snapshot_preflight(data.view_of(), digest) {
+            .Ok(_) => (),
+            .Err(why) => { std.sys.Stdio.eprintln(why); return 92u8 },
+        }
+        match blood.dev.intel_snapshot_provider(data.view_of()) { .Ok(_) => (), .Err(why) => { std.sys.Stdio.eprintln(why); return 100u8 } }
+        if mode == "verify" { return 0u8 }
+        if !(blood.dev.intel_snapshot_preflight(data.view_of(), "") is .Err(_)) { return 93u8 }
+        let c1 = std.sys.command("ignored")
+        c1.cwd = "/"; c1.args = ["A"]; c1.env = .Some(["STAGE_D_SELECTED=yes"]); c1.timeout_ns = 2_000_000_000u64
+        let c2 = c1.clone(); c2.args = ["B"]
+        let w: Vec<std.sys.Command> = [c1, c2]
+        match blood.dev.run_intel_snapshot(path, digest, w, 2, true, "") {
+            .Declined(why) => if why != "a signed snapshot is not a resident JIT" { return 94u8 },
+            _ => return 95u8,
+        }
+        match blood.dev.run_intel_snapshot(path, digest, w, 2, false, "") {
+            .Declined(why) => {
+                std.sys.Stdio.eprintln(why)
+                if mode == "non-darwin-control" && !blood.dev.intel_selected_host() { return 0u8 }
+                return 96u8
+            }
+            .Failed(why) => { std.sys.Stdio.eprintln(why); return 97u8 }
+            .Ran(out) => {
+                if mode != "native" || out.len() != 2 || out[0].status != .Code(17) || out[1].status != .Code(29) { return 98u8 }
+                if out[0].stdout != [65u8,0u8,255u8] || out[1].stdout != [66u8,0u8,255u8] || out[0].stderr != [97u8] || out[1].stderr != [98u8] { return 99u8 }
+                0u8
+            }
+        }
+    }
+}

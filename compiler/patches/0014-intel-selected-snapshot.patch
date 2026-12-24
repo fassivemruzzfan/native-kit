@@ -1,0 +1,259 @@
+diff --git a/compiler/dev/selected_snapshot.blood b/compiler/dev/selected_snapshot.blood
+new file mode 100644
+index 0000000..0939b2f
+--- /dev/null
++++ b/compiler/dev/selected_snapshot.blood
+@@ -0,0 +1,136 @@
++/// Preparation and execution of a signed Intel Darwin selected-test snapshot. This
++/// is the standalone dyld route, NOT a JIT. Never satisfy a resident-only request
++/// by spawning a snapshot, and never retry an observable case after submission.
++namespace blood.dev;
++
++pub const INTEL_SNAPSHOT_LIMIT: u64 = 256u64 * 1024u64 * 1024u64
++
++pub enum IntelSnapshotRun {
++    /// No case submitted; the caller's policy decides whether another route is allowed.
++    Declined(str),
++    /// A batch was submitted: even if capture failed, a case may already have run.
++    Failed(str),
++    Ran(Vec<std.sys.BytesOutput>),
++}
++
++pub fn intel_selected_host() -> bool {
++    std.os.target() is .MacOs && std.os.host_arch_raw() is .Some(.X86_64)
++}
++
++/// The private copy may move between directories. Only the system dylib and the
++/// compiler's absolute-RPATH provider keep their intended identity after that move.
++/// Reject relative paths, loader-relative dependencies and launch-time environment commands.
++pub fn intel_snapshot_provider(bytes: [u8]) -> Result<str, str> {
++    let f = binfmt.parse_macho64(bytes) ?? return .Err("invalid selected Mach-O")
++    let bounds = binfmt.load_commands(f) ?? return .Err("invalid selected load commands")
++    let cur = bounds.cursor()
++    let root: str = ""
++    let provider = false
++    let system = false
++    for d in f.dylibs {
++        let name = binfmt.dylib_name(f, d)
++        if d.cmd != binfmt.LC_LOAD_DYLIB { return .Err("unexpected selected library command") }
++        if name == "/usr/lib/libSystem.B.dylib" && !system { system = true }
++        else if name == "@rpath/libblood_rt_dev.dylib" && !provider { provider = true }
++        else { return .Err("unexpected selected library") }
++    }
++    while !cur.done() {
++        let cmd = cur.next(bytes) ?? return .Err("invalid selected load command")
++        if cmd.cmd == 0x27u32 { return .Err("selected dyld environment command") }
++        if cmd.cmd == 0x8000_001cu32 { // LC_RPATH
++            if root != "" || cmd.size < 16 { return .Err("invalid selected rpath") }
++            let off = binfmt.u32_le(bytes, cmd.at + 8) ?? return .Err("invalid selected rpath")
++            if off < 12 || off >= cmd.size { return .Err("invalid selected rpath") }
++            let lo = cmd.at + off.to_u64()
++            let end = cmd.at + cmd.size.to_u64()
++            let nul = std.bytes.find_byte(bytes, lo, end, 0u8)
++            if nul >= end || nul - lo > 1024 { return .Err("invalid selected rpath") }
++            root = std.bytes.to_str(bytes[lo..nul]) ?? return .Err("invalid selected rpath")
++            if !root.starts_with("/") || root.len < 2 || root.ends_with("/") || root.contains("//")
++                || root.ends_with("/.") || root.ends_with("/..") || root.contains("/./") || root.contains("/../") {
++                return .Err("selected rpath must be absolute and canonical")
++            }
++        }
++    }
++    if !cur.exhausted() || !system || provider != (root.len != 0u64) { return .Err("selected provider/rpath mismatch") }
++    .Ok(root)
++}
++
++/// All checks are on the compiler-owned copy of a bounded artifact. The expected
++/// full-image digest comes from the producer's receipt, never from the test request.
++/// An ad-hoc signature is an integrity check, not a statement about authorship.
++pub fn intel_snapshot_preflight(bytes: [u8], expected: str) -> Result<(), str> {
++    if bytes.len() < 32u64 || bytes.len() > INTEL_SNAPSHOT_LIMIT { return .Err("selected image size") }
++    if expected.len != 64 || std.enc.hex_32(std.hash.blake3(bytes)) != expected { return .Err("selected image digest") }
++    if !(binfmt.mach_magic(bytes) is .Thin64) { return .Err("selected image is not thin Mach-O") }
++    let f = binfmt.parse_macho64(bytes) ?? return .Err("invalid selected Mach-O")
++    if f.header.cputype != binfmt.CPU_TYPE_X86_64 || (f.header.cpusubtype & 0x7fff_ffffu32) != 3u32 || f.header.filetype != binfmt.MH_EXECUTE {
++        return .Err("expected an Intel x86_64 executable")
++    }
++    if f.header.flags & 0x20_0000u32 == 0u32 { return .Err("selected image must be position-independent") }
++    let build = f.build ?? return .Err("selected image has no deployment target")
++    if build.platform != binfmt.PLATFORM_MACOS || build.minos != 0x000e_0000u32 { return .Err("expected macOS 14.0 deployment target") }
++    let text = binfmt.segment_by_name(f, "__TEXT") ?? return .Err("selected image has no __TEXT")
++    let code = binfmt.section_by_name(f, "__TEXT", "__text") ?? return .Err("selected image has no code")
++    let entry = f.entryoff ?? return .Err("selected image has no LC_MAIN")
++    let lo = code.offset.to_u64()
++    if text.fileoff != 0 || text.filesize > bytes.len() || lo >= text.filesize || code.size == 0
++        || code.size > text.filesize - lo || entry < lo || entry - lo >= code.size || text.initprot != 5u32 {
++        return .Err("selected entry is outside executable code")
++    }
++    for s in f.segments {
++        if (s.maxprot & 6u32) == 6u32 || (s.initprot & 6u32) == 6u32 {
++            return .Err("selected image has writable executable memory")
++        }
++    }
++    let sig = binfmt.verify_adhoc(bytes) ?? return .Err("invalid selected image signature")
++    if sig.dataoff > bytes.len() || sig.datasize != bytes.len() - sig.dataoff {
++        return .Err("bytes outside the selected image signature")
++    }
++    .Ok(())
++}
++
++/// Freeze the verified bytes under a fresh, mode-0700 private parent. This avoids
++/// launching a path that the warm publisher can replace after preflight. Use dyld /
++/// posix_spawn, not an anonymous executable mapping or an architecture-specific trampoline.
++pub fn run_intel_snapshot(path: str, digest: str, cmds: Vec<std.sys.Command>, width: u64, require_jit: bool, pinned_root: str)
++    -> IntelSnapshotRun needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
++    if require_jit { return .Declined("a signed snapshot is not a resident JIT") }
++    if !intel_selected_host() { return .Declined("selected snapshot requires Darwin x86_64") }
++    if width == 0 || width > 64 || cmds.len() > 256 || !path.starts_with("/") || path.contains("\0") {
++        return .Declined("invalid selected snapshot window")
++    }
++    if cmds.len() == 0 { return .Ran([]) }
++    let data = std.sys.Fs.read_regular_bounded_nofollow(path, INTEL_SNAPSHOT_LIMIT) ?? return .Declined("cannot read selected image")
++    match intel_snapshot_preflight(data.view_of(), digest) { .Ok(_) => (), .Err(why) => return .Declined(why) }
++    // pinned_root is empty for self-contained executables. The Darwin provider
++    // wrapper holds owner-verified directory + dylib descriptors across this entire call.
++    match intel_snapshot_provider(data.view_of()) {
++        .Err(why) => return .Declined(why),
++        .Ok(found) => if found != pinned_root { return .Declined("selected provider does not match pinned root") },
++    }
++    for c in cmds {
++        let env = c.env ?? return .Declined("selected case inherits the host environment")
++        if !c.cwd.starts_with("/") { return .Declined("selected case has relative working directory") }
++        for e in env { if e.starts_with("DYLD_") { return .Declined("selected case overrides dyld") } }
++    }
++    let dir = std.os.temp_dir("/tmp", "blood-intel-cases") ?? return .Declined("cannot create private snapshot directory")
++    defer { let _ = try std.sys.Fs.remove_tree(dir) }
++    let exe = "$dir/selected"
++    let fd = std.sys.Fs.open(exe, .CreateNew) ?? return .Declined("cannot create selected snapshot")
++    let ok = (try std.sys.Fs.write_all(fd, data.view_of())).is_ok() && (try std.os.fchmod(fd.borrow().raw_fd(), 0o500u32)).is_ok()
++    let closed = (try std.sys.Fs.close(move fd)).is_ok()
++    if !ok || !closed { return .Declined("cannot freeze selected snapshot") }
++    let window: Vec<std.sys.Command> = []
++    for original in cmds {
++        // Commands were constructed by the selected-test driver; preserve each case's
++        // arguments, cwd, environment, capture controls, deadline and its reply index.
++        let cmd = original.clone()
++        cmd.program = exe.clone()
++        window.push(move cmd)
++    }
++    // Commit boundary. Do not translate an OS/capture failure or a missing row into Declined.
++    let results = std.sys.run_capture_batch(window, width) ?? return .Failed("selected snapshot capture failed after submission")
++    if results.len() != cmds.len() { return .Failed("incomplete selected snapshot window after submission") }
++    .Ran(results)
++}
+diff --git a/compiler/dev_arm64/channel.blood b/compiler/dev_arm64/channel.blood
+index ecab694..8b1f29b 100644
+--- a/compiler/dev_arm64/channel.blood
++++ b/compiler/dev_arm64/channel.blood
+@@ -290,7 +290,7 @@ priv fn serve(exe: str, root: str, endpoint: str) needs { std.os.Libc, std.sys.F
+ }
+ 
+ pub fn worker_main(args: Vec<str>) -> u8 {
+-    if !(std.os.target() is .MacOs) || args.len() != 3 { return 2 }
++    if !arm64_worker_host() || args.len() != 3 { return 2 }
+     provide { std.os.Libc, std.sys.SystemFs, std.sys.ProcSys } {
+         // Detach via double-fork before `dlopen` or mapping the arena so `spawn_worker_with_ino`
+         // can reap the intermediate child immediately and init reaps the supervisor on idle exit.
+@@ -652,7 +652,7 @@ priv fn await_committed_reply(
+ /// exact pre-commit decline reason and releasing `.jobs.lock` immediately after
+ /// the commit handoff (before waiting on child execution).
+ pub fn run_worker_checked(image: JitImage, cmds: Vec<std.sys.Command>, width: u64) -> RunWorkerResult needs { std.os.Libc } {
+-    if !(std.os.target() is .MacOs) { return .Declined("Darwin test worker") }
++    if !arm64_worker_host() { return .Declined("ARM64 Darwin test worker") }
+     let quiet = provide { std.sys.SystemEnv } { (std.sys.Env.var("BLOOD_BACKTRACE") ?? "") == "0" }
+     let idle_ms = worker_idle_ms()
+     let .Some(rpath) = normalize_worker_rpath(image.imports.rpath) else { return .Failed(io_fault("worker root path")) }
+diff --git a/compiler/dev_arm64/intel_snapshot_provider.blood b/compiler/dev_arm64/intel_snapshot_provider.blood
+new file mode 100644
+index 0000000..c575959
+--- /dev/null
++++ b/compiler/dev_arm64/intel_snapshot_provider.blood
+@@ -0,0 +1,20 @@
++/// Intel standalone selected-test route. Uses the same owner-verified private provider
++/// descriptor + receipt/digest discipline as the Darwin worker. This is intentionally
++/// not the resident JIT route and does not switch on a public backend.
++namespace blood.dev_arm64;
++
++pub fn run_intel_provider_snapshot(path: str, digest: str, root: str, cmds: Vec<std.sys.Command>, width: u64, require_jit: bool)
++    -> blood.dev.IntelSnapshotRun needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
++    if require_jit { return .Declined("a signed snapshot is not a resident JIT") }
++    if !blood.dev.intel_selected_host() { return .Declined("selected snapshot requires Darwin x86_64") }
++    if root == "" { return blood.dev.run_intel_snapshot(path, digest, cmds, width, false, "") }
++    let pinned = match (try pin_provider_dir_for_dlopen(root)) {
++        .Ok(p) => p,
++        .Err(e) => return .Declined(blood.dev.fault_text(e)),
++    }
++    defer close_pinned_provider(move pinned)
++    if root != pinned.canonical_root || !provider_still_pinned(pinned) { return .Declined("selected provider changed before submission") }
++    let r = blood.dev.run_intel_snapshot(path, digest, cmds, width, false, pinned.canonical_root)
++    if !(r is .Declined(_)) && !provider_still_pinned(pinned) { return .Failed("selected provider changed after submission") }
++    move r
++}
+diff --git a/compiler/dev_arm64/jit.blood b/compiler/dev_arm64/jit.blood
+index 147507c..513bf66 100644
+--- a/compiler/dev_arm64/jit.blood
++++ b/compiler/dev_arm64/jit.blood
+@@ -3,6 +3,12 @@
+ /// Never map a test or load its provider in the compiler process.
+ namespace blood.dev_arm64;
+ 
++/// The MAP_JIT installer below contains an ARM entry and ARM-only layout rules.
++/// A generic "MacOs" test would admit x86 and try to install non-native code.
++fn arm64_worker_host() -> bool {
++    std.os.target() is .MacOs && std.os.host_arch_raw() is .Some(.Aarch64)
++}
++
+ @derive(bind.Pack)
+ pub struct JitImage {
+     path: str
+@@ -65,7 +71,7 @@ fn release_arena(base: u64, system: u64, runtime: u64) {
+ }
+ 
+ priv fn open_arena(root: str) -> JitArena needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+-    if std.os.target_os() != 1u8 || !root.starts_with("/") { fail blood.dev.BackendFault.Unsupported("Darwin JIT provider") }
++    if !arm64_worker_host() || !root.starts_with("/") { fail blood.dev.BackendFault.Unsupported("Darwin JIT provider") }
+     let base = blood.dev.mac_jit_map(JIT_SIZE) ?? fail blood.dev.BackendFault.Unsupported("MAP_JIT unavailable")
+     let system = blood.dev.posix_dlopen(SYSTEM_PATH, blood.dev.MAC_RTLD_NOW_LOCAL)
+     if system == 0 {
+@@ -100,7 +106,7 @@ priv fn close_arena(arena: JitArena) {
+ }
+ 
+ priv fn install_image(mut arena: JitArena, image: JitImage) needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+-    if std.os.target_os() != 1u8 { fail blood.dev.BackendFault.Unsupported("Darwin JIT worker") }
++    if !arm64_worker_host() { fail blood.dev.BackendFault.Unsupported("ARM64 Darwin JIT worker") }
+     let m = image.mach
+     if arena.root != image.imports.rpath || image.digest.len != 64 || m.main >= m.got || m.main % 4 != 0 || m.got > m.data || m.data > m.link || m.link > m.size || m.size > JIT_SIZE || image.imports.names.len() > (m.data - m.got) / 8 {
+         fail invalid("incompatible test image")
+diff --git a/compiler/dev_arm64/worker_tests.blood b/compiler/dev_arm64/worker_tests.blood
+index 81a37f2..5d86c98 100644
+--- a/compiler/dev_arm64/worker_tests.blood
++++ b/compiler/dev_arm64/worker_tests.blood
+@@ -186,7 +186,7 @@ test "closes JIT arena handles on partial open failure and repeated open and clo
+     close_arena(JitArena { base: 0, system: 0, runtime: 0, root: "" })
+     provide { std.os.Libc, std.sys.Host } {
+         assert (try open_arena("relative/provider")) is .Err(.Unsupported(_))
+-        if !std.os.macos() {
++        if !arm64_worker_host() {
+             assert (try open_arena("/tmp")) is .Err(.Unsupported(_))
+             return
+         }
+@@ -291,7 +291,7 @@ test "arena_matches_image checks full install key and shrink_zero_and_flush cove
+ }
+ 
+ test "checks single-threaded before installing an image in prepare_cases" {
+-    if !std.os.macos() { return }
++    if !arm64_worker_host() { return }
+     let imports = import_plan(fixture_imports().names, "/provider") ?? return assert false
+     let mach = mach_layout(imports, 4096, 8192, 128, 80) ?? return assert false
+     let digest = std.enc.hex_32(std.hash.blake3(b"a"))
+@@ -566,9 +566,9 @@ test "Darwin channel releases jobs lock after commit and retires only matching i
+ 
+     if std.os.target_os() >= 2u8 { return }
+     provide { std.os.Libc, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+-        if !std.os.macos() {
++        if !arm64_worker_host() {
+             let .Declined(why) = run_worker_checked(dummy_img, [], 1) else { return assert false }
+-            assert why == "Darwin test worker"
++            assert why == "ARM64 Darwin test worker"
+             assert (run_worker(dummy_img, [], 1)?) is .None
+         }
+ 

@@ -41,4 +41,5 @@ sh "$src/tools/smoke-real-pkg.sh" "$st/blood" "$src/pkg/toml"
 BLOOD="$st/blood" bash "$here/test-compiler-modes.sh"
 BLOOD="$st/blood" bash "$here/test-dev-backends.sh"
 python3 -B "$here/tests/dev-macho/test.py" "$src" "$st/blood"
+python3 -B "$here/tests/dev-selected-snapshot/test.py" "$src" "$st/blood"
 printf 'PASS: extracted compiler release, std-store, upstream release payload and TOML test suite\n'
