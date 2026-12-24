@@ -52,3 +52,18 @@ a live native C header change. Direct Program lowering does not mean the
 provider/runtime uses no external toolchain: its separate dylib is proved and
 linked. A Linux control, a Mach-O object, or a signed subprocess is not proof
 of a working Intel JIT.
+
+Run the selected-test gate with the same extracted compiler and store.
+
+```sh
+BLOOD_COMPILER=/absolute/path/to/blood \
+BLOOD_STD_STORE=/absolute/path/to/std-store \
+bash compiler/test-intel-direct-tests.sh
+```
+
+With the experimental switch enabled, K2 freezes a signed image for one test
+before releasing its cache lock. Isolated tests can use the Intel worker.
+`BLOOD_DEV_JIT=1` requires that worker and refuses host and FFI cases.
+`BLOOD_DEV_JIT=0` runs the signed snapshot in a separate process. A failure
+after worker submission ends the invocation to avoid repeating test effects.
+The package gate checks the execution lane and case count alongside the verdict.
