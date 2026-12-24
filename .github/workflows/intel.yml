@@ -41,6 +41,11 @@ on:
         type: choice
         default: 'linux-ir'
         options: ['linux-ir', 'arm-cross']
+      intel_runner:
+        description: 'Native Intel runner (not Sonoma 14.0)'
+        type: choice
+        default: 'macos-15-intel'
+        options: ['macos-15-intel', 'macos-26-intel']
 
 # No paid larger runners, release publication, secrets, or persistent/owner
 # self-hosted runner exposure. Public repo standard runners only.
@@ -105,7 +110,7 @@ jobs:
     # GitHub retired its macOS 14 hosted image on Nov 2, 2026. This
     # executes natively on Intel 15; Mach-O minimum target is 14.0.
     # Physical Sonoma execution is separately necessary before claiming it.
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.intel_runner || 'macos-15-intel' }}
     timeout-minutes: 180
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'

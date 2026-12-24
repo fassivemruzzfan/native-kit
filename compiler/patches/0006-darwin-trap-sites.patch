@@ -1,3 +1,42 @@
+diff --git a/compiler/codegen/sites.blood b/compiler/codegen/sites.blood
+index 3880227..a25d2f2 100644
+--- a/compiler/codegen/sites.blood
++++ b/compiler/codegen/sites.blood
+@@ -1,11 +1,12 @@
+ /// Trap-site records: the layout and identity of the `@.site_` / `@.lsite_` constants a body's
+ /// cold paths hand the runtime, shared by every backend.
+ ///
+-/// A site is one zero-relocation record: an `i32` distance from the record to its owner's blame
+-/// string (the assembler folds it to one PC-relative relocation), then the expression id, or
+-/// [[SITE_LOCATED_EXPR]] with a third `i32` distance to a deduplicated `"file:line"` string. No
+-/// word is a pointer, so a site costs no dynamic relocation and a reader recovers the name in two
+-/// instructions.
++/// Ordinary relative records store an i32 distance to the owner's string, then an expression id
++/// (or [[SITE_LOCATED_EXPR]] and a further i32 distance to a file:line C string). The native
++/// byte emitter and anonymous/runtime sites use this form unchanged. Intel Mach-O LLVM named
++/// records instead start with a zero distance: the actual external string pointer follows at
++/// byte 8 (unlocated) or 16 (located). A located record still gives its location offset at byte 8.
++/// This avoids unsupported external-symbol subtraction and retains real diagnostic names.
+ namespace compiler;
+ 
+ /// The expression word of a trap with no expression id.
+@@ -15,13 +16,13 @@ pub const SITE_EXPR_NONE: i32 = -1
+ /// to its `"file:line"` C string, instead of an expression id.
+ pub const SITE_LOCATED_EXPR: i32 = -2
+ 
+-/// The bytes an unlocated site record occupies: `fn_off`, `expr`.
++/// Bytes in the relative unlocated record header: `fn_off`, `expr`.
+ pub const SITE_RECORD_BYTES_UNLOCATED: u64 = 8
+ 
+-/// The bytes a located site record occupies: `fn_off`, the sentinel, `loc_off`.
++/// Bytes in the relative located record header: `fn_off`, the sentinel, `loc_off`.
+ pub const SITE_RECORD_BYTES_LOCATED: u64 = 12
+ 
+-/// A site record is four-byte aligned: every word is an `i32` PC-relative distance.
++/// Alignment of a relative site header. Pointer-carrying Intel Mach-O LLVM records use eight.
+ pub const SITE_RECORD_ALIGN: u64 = 4
+ 
+ /// The expression word a site writes: the expression id, or [[SITE_EXPR_NONE]]. Only a value that
 diff --git a/compiler/llvm/llvm_rt_prelude.blood b/compiler/llvm/llvm_rt_prelude.blood
 index fab9a75..e0d7da5 100644
 --- a/compiler/llvm/llvm_rt_prelude.blood
@@ -35,7 +74,7 @@ index fab9a75..e0d7da5 100644
      out.push("br i1 %is_loc_fs, label %sf_loc, label %sf_exp\nsf_loc:\n%swl = call i32 (ptr, ...) @printf(ptr nonnull @.fail_suppressed_loc_fmt, i32 %fn_len_fs, ptr %fn_name_fs, ptr %loc_ptr_fs)\nbr label %sf_next\nsf_exp:\n%swe = call i32 (ptr, ...) @printf(ptr nonnull @.fail_suppressed_fmt, i32 %fn_len_fs, ptr %fn_name_fs, i32 %expr_id_fs)\nbr label %sf_next\nsf_next:\n%j1 = add i32 %j, 1\nbr label %supp_loop\nsupp_tail:\n%sd = load i64, ptr %sdp, align 8\n%sdany = icmp ne i64 %sd, 0\nbr i1 %sdany, label %say_supp_dropped, label %exit\nsay_supp_dropped:\n%wsd = call i32 (ptr, ...) @printf(ptr nonnull @.fail_suppressed_dropped_fmt, i64 %sd)\nbr label %exit\nexit:\n%fl = call i32 @fflush(ptr null)\ncall void @_exit(i32 1)\nunreachable\n}\n\n")
  }
 diff --git a/compiler/llvm/llvm_traps_tests.blood b/compiler/llvm/llvm_traps_tests.blood
-index c48c903..dd82656 100644
+index c48c903..3a53ebd 100644
 --- a/compiler/llvm/llvm_traps_tests.blood
 +++ b/compiler/llvm/llvm_traps_tests.blood
 @@ -261,14 +261,14 @@ test "trap prelude handlers emit exact prologue, catch/unwind, stderr, exit IR a
@@ -55,7 +94,7 @@ index c48c903..dd82656 100644
      let bounds_prog: str = ""
      push_bounds_trap_handler_for(mut bounds_prog, "hidden ", false, LlvmTarget.X86_64Linux)
      let want_bounds_prog = "define hidden void @__blood_trap_bounds(ptr %site, i64 %index, i64 %len) cold noreturn noinline #0 {\nentry:\n${decode_b}br i1 %is_loc_b, label %ploc, label %pexp\nploc:\n%wl = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_bounds_loc_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, ptr %loc_ptr_b, i64 %index, i64 %len)\nbr label %pfin\npexp:\n%we = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_bounds_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, i32 %expr_id_b, i64 %index, i64 %len)\nbr label %pfin\npfin:\n${RESTORE_ABNORMAL_IR}%fp = call ptr @llvm.frameaddress.p0(i32 0)\n%fpi = ptrtoint ptr %fp to i64\ncall void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @_exit(i32 101)\nunreachable\n}\n\n"
-@@ -393,3 +393,23 @@ test "utf8_boundary trap prints the boundary hint on stderr while other traps om
+@@ -393,3 +393,58 @@ test "utf8_boundary trap prints the boundary hint on stderr while other traps om
          assert !ovf_res.stderr.contains(TRAP_UTF8_HINT.text)
      }
  }
@@ -78,6 +117,41 @@ index c48c903..dd82656 100644
 +    assert decoder.contains("%abs_probe = icmp eq i32 %fn_off_probe, 0")
 +    assert decoder.contains("%abs_off_probe = select i1 %abs_loc_probe, i64 16, i64 8")
 +    assert decoder.contains("%fn_name_probe = phi ptr")
++    if !std.os.linux() && !std.os.macos() { return }
++    // Cross-assemble with a *different object* defining the owner. Then build for
++    // the current native host and check real strings/IDs rather than IR text alone.
++    provide { std.os.Libc } {
++        // These records and their decoder only need opaque pointers, not the LLVM 23
++        // instructions elsewhere in the full compiler's IR verifier suite.
++        let requested_cc = ir_judge_env("BLOOD_CC")
++        let cc = if requested_cc == "" { "clang" } else { requested_cc.clone() }
++        assert ir_judge_major(cc) >= 15u64
++        let dir = std.os.temp_dir("/tmp", "blood-intel-blame")?
++        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
++        let ir = "$owner = external hidden constant i8\n$body"
++        ir.push("define ptr @read_name(i32 %mode, ptr %loc, ptr %expr) {\nentry:\n%is1 = icmp eq i32 %mode, 1\n%is2 = icmp eq i32 %mode, 2\n%initial = select i1 %is1, ptr $located, ptr $named\n%site = select i1 %is2, ptr $anon, ptr %initial\n")
++        ir.push(decoder)
++        ir.push("store ptr %loc_ptr_probe, ptr %loc\nstore i32 %expr_id_probe, ptr %expr\nret ptr %fn_name_probe\n}\n")
++        shard_test_write("$dir/traps.ll", ir)?
++        let drv = "#include <string.h>\nextern const char *read_name(int,const char **,int *);\nconst char external_owner[]=\"sample#123456789abc\";\nint main(void) { for (int i=0;i<3;i++) { const char *loc=0; int e=0; const char *name=read_name(i,&loc,&e); if (strcmp(name,i==2?\"?\":external_owner)) return 1; if(e!=(i==0?3:i==1?-2:-1))return 2; if(i==1?(!loc||strcmp(loc,\"main.blood:11\")):!!loc)return 3; } return 0; }\n"
++        shard_test_write("$dir/owner.c", drv)?
++        let assemble = std.sys.command(cc)
++        for a in ["-Wno-override-module", "--target=x86_64-apple-macosx14.0", "-O2", "-c", "$dir/traps.ll", "-o", "$dir/traps.o"] {
++            std.sys.arg(mut assemble, a)
++        }
++        let link = std.sys.command(cc)
++        for a in ["-Wno-override-module", "-O2", "$dir/traps.ll", "$dir/owner.c", "-o", "$dir/check"] {
++            std.sys.arg(mut link, a)
++        }
++        provide { std.sys.SystemProcess } {
++            let a = std.sys.Process.run_status(assemble)?
++            if !(a.status is std.sys.Exit.Code { code: 0 }) { std.os.print("Intel Mach-O assemble: ${a.stderr}\n")?; fail std.sys.Nonzero { output: a } }
++            let b = std.sys.Process.run_status(link)?
++            if !(b.status is std.sys.Exit.Code { code: 0 }) { std.os.print("native decoder link: ${b.stderr}\n")?; fail std.sys.Nonzero { output: b } }
++            let c = std.sys.Process.run_status(std.sys.command("$dir/check"))?
++            assert c.status is std.sys.Exit.Code { code: 0 }
++        }
++    }
 +}
 diff --git a/compiler/llvm/llvm_unit_rt.blood b/compiler/llvm/llvm_unit_rt.blood
 index 828ef01..3e76fdd 100644
@@ -93,10 +167,20 @@ index 828ef01..3e76fdd 100644
      for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
      push_among_handler_for(mut out, link, exports, pal, target)
 diff --git a/compiler/llvm/runtime/trap_sites.blood b/compiler/llvm/runtime/trap_sites.blood
-index 94de9e8..76fca69 100644
+index 94de9e8..53b9aaf 100644
 --- a/compiler/llvm/runtime/trap_sites.blood
 +++ b/compiler/llvm/runtime/trap_sites.blood
-@@ -216,7 +216,13 @@ pub fn intern_site(mut t: TrapSiteTable, owner: str, expr: Option<u32>, target:
+@@ -208,7 +208,8 @@ pub fn intern_anon_fn(mut t: TrapSiteTable, target: LlvmTarget) -> str {
+ /// One trap site: an 8-byte { i32 fn_off, i32 expr } record whose first word is the distance from
+ /// the record to its owner's blame string (trunc (sub (ptrtoint owner) (ptrtoint site))). The
+ /// assembler folds it to one PC-relative relocation against the owner, so a site costs no dynamic
+-/// relocation and no pointer word, and a reader recovers the name in two instructions.
++/// relocation and no pointer word, and a reader recovers the name in two instructions. On
++/// Intel Mach-O, named records carry the owner as an absolute symbol pointer instead.
+ pub fn intern_site(mut t: TrapSiteTable, owner: str, expr: Option<u32>, target: LlvmTarget) -> str {
+     t.trap_interns = t.trap_interns + 1u64
+     if t.strip_blame { return intern_anon_site_inner(mut t, target) }
+@@ -216,7 +217,13 @@ pub fn intern_site(mut t: TrapSiteTable, owner: str, expr: Option<u32>, target:
      let sym = site_symbol(owner, expr_word)
      if trap_has_site_key(mut t, sym) { return sym }
      let (link, local) = site_row_linkage(target)
@@ -111,7 +195,7 @@ index 94de9e8..76fca69 100644
      sym
  }
  
-@@ -236,13 +242,20 @@ pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, targ
+@@ -236,13 +243,20 @@ pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, targ
      }
      let loc_hex = derive_hex64(SITE_LOC_DOMAIN, loc_text)
      let loc_sym = loc_symbol(loc_hex)
@@ -134,7 +218,7 @@ index 94de9e8..76fca69 100644
      }
      if t.idx.loc_owner != owner {
          t.idx.loc_syms.clear()
-@@ -255,8 +268,15 @@ pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, targ
+@@ -255,8 +269,15 @@ pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, targ
  
  /// Inline site decoder: loads `%fn_name_<id>`, computes `#<12-lowercase-hex>`-trimmed `%fn_len_<id>`,
  /// loads `%expr_id_<id>`, and resolves `%is_loc_<id>` / `%loc_ptr_<id>` when `expr_id == -2`.
