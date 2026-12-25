@@ -6,6 +6,7 @@ set -euo pipefail
 [[ $(sysctl -in sysctl.proc_translated 2>/dev/null || true) != 1 ]]
 version=$(sw_vers -productVersion)
 [[ ${version%%.*} -ge 14 ]]
+here=$(cd "$(dirname "$0")" && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/blood-intel-tests.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
@@ -85,4 +86,5 @@ if "$BLOOD_COMPILER" --db "$tmp/db" --json test --engine native --exact -k demo.
 fi
 [[ ! -s capture && ! -s stats.runner ]]
 jq -e '.ok == false and (tostring | contains("Intel JIT cannot run a host"))' result >/dev/null
+python3 -B "$here/tests/selected-intel-ffi/check.py" --blood "$BLOOD_COMPILER" --store "$BLOOD_STD_STORE" --work "$tmp/ffi-case"
 printf 'PASS: Intel macOS %s selected JIT and signed snapshots\n' "$version"

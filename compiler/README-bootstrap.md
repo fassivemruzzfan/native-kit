@@ -105,6 +105,17 @@ The Intel workflow re-extracts the actual release archive, checks signatures and
 library outside the checkout, and runs upstream’s real TOML package checks, native and VM tests,
 and warm-cache assertions before uploading it.
 
+The Intel SDK package gate requires every public `bnk_`/`blood_` declaration in
+its generated C header to be exported from the dylib and defined by an actual
+object in the XCFramework archive. A matching copy of the header or a symbol
+named only in an import does not count. This checks the symbol surface, not
+calling conventions or behavior; the extracted native client tests still run.
+The [earlier Devin build at `461a6746`](https://github.com/fassivemruzzfan/native-kit/actions/runs/51776925822/job/160079300884)
+ran its released clients on Intel macOS 26.7.3. Its SDK ZIP
+(`d5084f41ba70b616cad1ed8e1dbf1055912a3cbc5c238cb5ec6cbc7f5ba4d8a0`)
+has all 10 current declarations in both libraries and 47 static members. It is
+not an execution receipt for the current branch or for Sonoma 14.8.2.
+
 **Verification scope.** GitHub retired its macOS 14 hosted runner in November 2026
 ([official notice](https://github.com/actions/runner-images/issues/13518)).
 Automatic builds use `macos-26-intel`. Manual runs can also select `macos-15-intel`.
