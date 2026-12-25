@@ -1,0 +1,15 @@
+diff --git a/compiler/runner/test_exec.blood b/compiler/runner/test_exec.blood
+index 4c63a73..709c247 100644
+--- a/compiler/runner/test_exec.blood
++++ b/compiler/runner/test_exec.blood
+@@ -1213,7 +1213,9 @@ priv fn native_window_req(
+         }
+         raw = reply.outputs
+     } else if jit is .Some(.MacX64(plan)) {
+-        if !std.sys.allows_native_spawn() || (require && batch_has_host(cmds)) { fail NativeWindowFault.Incomplete }
++        // This singleton API, like upstream signed capture, owns a real process
++        // layer. Injected K2 group callers instead retain their supplied Process.
++        if require && batch_has_host(cmds) { fail NativeWindowFault.Incomplete }
+         let off: u64 = 0u64
+         let lanes: Vec<bool> = []
+         while off < armed.len() {

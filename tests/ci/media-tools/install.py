@@ -134,11 +134,24 @@ def install(area, packages, files):
     return tools
 
 
+def write_bin_dir(path, tools):
+    # A local shell cannot receive PATH from this child process. Expose only the
+    # verified tool wrappers, not the entire conda environment. Never overwrite.
+    with path.open("x", encoding="utf-8") as out:
+        out.write(str(tools.resolve()) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify-downloads", metavar="DIR", type=Path,
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify-downloads", metavar="DIR", type=Path,
                         help="verify the locked archives only; does not run Intel tools")
+    mode.add_argument("--bin-dir-file", metavar="NEW_FILE", type=Path,
+                      help="after a successful local install write the verified wrapper directory here")
     opts = parser.parse_args()
+    if opts.bin_dir_file and (opts.bin_dir_file.exists() or opts.bin_dir_file.is_symlink()
+                              or not opts.bin_dir_file.parent.is_dir()):
+        parser.error("--bin-dir-file needs a new file in an existing directory")
     packages = read_lock(LOCK)
     records = [MAMBA] + packages
     if opts.verify_downloads is not None:
@@ -155,6 +168,8 @@ def main():
         parser.error("macOS 14 or newer is required")
     area = Path(tempfile.mkdtemp(prefix="native-kit-ffmpeg-", dir=os.getenv("RUNNER_TEMP"))).resolve()
     tools = install(area, packages, download(records, area / "archives"))
+    if opts.bin_dir_file is not None:
+        write_bin_dir(opts.bin_dir_file, tools)
     if os.getenv("GITHUB_PATH"):
         with open(os.environ["GITHUB_PATH"], "a") as out:
             out.write(str(tools) + "\n")

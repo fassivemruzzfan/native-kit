@@ -1,0 +1,197 @@
+diff --git a/compiler/dev_arm64/channel.blood b/compiler/dev_arm64/channel.blood
+index 82d298f..801c49a 100644
+--- a/compiler/dev_arm64/channel.blood
++++ b/compiler/dev_arm64/channel.blood
+@@ -709,7 +709,7 @@ pub fn run_worker_checked(image: JitImage, cmds: Vec<std.sys.Command>, width: u6
+ 
+ /// Only the selected-test driver supplies 'isolated' from compiler effect analysis.
+ /// Do not silently execute a standalone snapshot when a strict request declines.
+-pub fn run_intel_worker_checked(image:IntelJitReceipt, cmds:Vec<std.sys.Command>, width:u64, isolated:bool) -> RunWorkerResult needs {std.os.Libc} {
++pub fn run_intel_worker_checked(image:IntelJitReceipt, cmds:Vec<std.sys.Command>, width:u64, isolated:bool, expected_provider:str="") -> RunWorkerResult needs {std.os.Libc} {
+     if !blood.dev.intel_selected_host() {return .Declined("Intel signed JIT requires Darwin x86_64")}
+     if !isolated {return .Declined("Intel JIT rejects host or FFI cases")}
+     if image.schema!=INTEL_JIT_SCHEMA || image.digest.len!=64 || width==0 || width>64 || cmds.len()==0 || cmds.len()>256 {return .Declined("invalid Intel JIT receipt or window")}
+@@ -724,7 +724,8 @@ pub fn run_intel_worker_checked(image:IntelJitReceipt, cmds:Vec<std.sys.Command>
+         cases.push(blood.dev.WorkerCase{args:c.args.clone(),cwd:c.cwd.clone(),env:env.clone(),timeout_ns:c.timeout_ns})
+     }
+     let n=cases.len(); let limit=batch_reply_limit_ms(cases)
+-    let b=IntelWorkerBatch{schema:INTEL_JIT_SCHEMA,image:image.clone(),cases,width,isolated}
++    if expected_provider!="" && expected_provider.len!=64u64 {return .Declined("invalid original Intel provider digest")}
++    let b=IntelWorkerBatch{schema:INTEL_JIT_SCHEMA,image:image.clone(),cases,width,isolated,expected_provider:expected_provider.clone()}
+     submit_worker_window(root,b,n,limit,quiet,worker_idle_ms())
+ }
+ priv fn submit_worker_window<T:bind.Pack>(rpath:str,batch:T,expected:u64,limit_ms:i32,quiet:bool,idle_ms:i32) -> RunWorkerResult needs {std.os.Libc} {
+diff --git a/compiler/dev_arm64/intel_jit_worker.blood b/compiler/dev_arm64/intel_jit_worker.blood
+index d6ce20b..27bff25 100644
+--- a/compiler/dev_arm64/intel_jit_worker.blood
++++ b/compiler/dev_arm64/intel_jit_worker.blood
+@@ -3,7 +3,7 @@
+ namespace blood.dev_arm64;
+ 
+ pub const INTEL_JIT_WORKER_FLAG: str="--internal-darwin-intel-test-worker"
+-priv const INTEL_JIT_SCHEMA: str="blood.dev.intel.signed-worker.v1"
++priv const INTEL_JIT_SCHEMA: str="blood.dev.intel.signed-worker.v2"
+ 
+ @derive(bind.Pack)
+ pub struct IntelJitReceipt {
+@@ -16,7 +16,7 @@ pub struct IntelJitReceipt {
+     priv imports: Vec<IntelJitImport>
+ }
+ @derive(bind.Pack)
+-struct IntelWorkerBatch { schema:str, image:IntelJitReceipt, cases:Vec<blood.dev.WorkerCase>, width:u64, isolated:bool }
++struct IntelWorkerBatch { schema:str, image:IntelJitReceipt, cases:Vec<blood.dev.WorkerCase>, width:u64, isolated:bool, expected_provider:str="" }
+ 
+ /// Make a request from an already-frozen typed producer receipt, not a test
+ /// spec's filename. Check the original inode on both sides of the digest read.
+@@ -85,6 +85,9 @@ priv fn intel_prepare_window(mut active:IntelJitGeneration, p:IntelWorkerProvide
+         || !b.isolated || b.width==0 || b.width>64 || b.cases.len()==0 || b.cases.len()>256
+         || image.root!=p.pin.canonical_root || image.digest.len!=64 || !image.path.starts_with("/") || image.path.contains("\0")
+         || image.size==0 || image.size>blood.dev.INTEL_SNAPSHOT_LIMIT || !provider_still_pinned(p.pin) { fail invalid("ineligible Intel JIT request or stale provider") }
++    // A high-level selected Test pins the original provider from its K2
++    // publication. Reject an independently valid replacement before READY.
++    if b.expected_provider!="" && b.expected_provider!=p.receipt.digest { fail invalid("frozen Intel Test provider changed") }
+     let commands:Vec<std.sys.Command>=[]
+     for c in b.cases {
+         if !c.cwd.starts_with("/") {fail invalid("relative Intel JIT case directory")}
+diff --git a/compiler/dev_arm64/intel_test_image.blood b/compiler/dev_arm64/intel_test_image.blood
+index f48ad52..a7628c5 100644
+--- a/compiler/dev_arm64/intel_test_image.blood
++++ b/compiler/dev_arm64/intel_test_image.blood
+@@ -3,11 +3,12 @@
+ /// Neither an ordinary Program nor an arbitrary MH_EXECUTE is a case executable.
+ namespace blood.dev_arm64;
+ 
+-priv const FROZEN_INTEL_TEST: str = "blood.dev.macos-x86_64.selected.v1:"
++priv const FROZEN_INTEL_TEST: str = "blood.dev.macos-x86_64.selected.v2:"
+ 
+ pub fn IntelMachImage.selected_count(i: IntelMachImage) -> u64 {
+-    let end = FROZEN_INTEL_TEST.len + 64u64
+-    if i.format.len <= end + 1u64 || !i.format.starts_with(FROZEN_INTEL_TEST) || i.format[end..end+1u64] != ":" { return 0u64 }
++    let split = FROZEN_INTEL_TEST.len + 64u64
++    let end = split + 65u64
++    if i.format.len <= end + 1u64 || !i.format.starts_with(FROZEN_INTEL_TEST) || i.format[split..split+1u64] != ":" || i.format[end..end+1u64] != ":" { return 0u64 }
+     let n = std.text.parse_u64(i.format[end+1u64..i.format.len]) ?? return 0u64
+     if n > 4294967295u64 { 0u64 } else { n }
+ }
+@@ -21,11 +22,28 @@ priv fn selected_frozen_hash(i: IntelMachImage) -> str {
+     i.format[FROZEN_INTEL_TEST.len..FROZEN_INTEL_TEST.len+64u64].clone()
+ }
+ 
++priv fn selected_provider_hash(i: IntelMachImage) -> str {
++    let start = FROZEN_INTEL_TEST.len + 65u64
++    i.format[start..start+64u64].clone()
++}
++
++priv fn pinned_test_provider_matches(pin: PinnedProviderDylib, expected: str, inspect: bool) -> bool needs { std.os.Libc, std.sys.Fs } {
++    let saved: ProviderReceipt = read_packet_at(pin.dir,"receipt") ?? return false
++    if expected.len != 64u64 || saved.digest != expected || !provider_still_pinned(pin) { return false }
++    if !inspect { return true } // pin_provider_dir_for_dlopen already hashed the pinned fd.
++    let bytes = read_regular_at_bounded(pin.dir,DEV_DYLIB,blood.dev.INTEL_SNAPSHOT_LIMIT) ?? return false
++    std.enc.hex_32(std.hash.blake3(bytes.view_of())) == expected
++        && (try verify_provider(bytes.view_of(),saved.exports,.X86_64MacOs)).is_ok() && provider_still_pinned(pin)
++}
++
+ /// Called only after the K2 publisher verifies the closed Test's lineage, case
+ /// order/count, and live image and provider proofs, under the image writer lock.
+-pub fn freeze_selected_intel(image: IntelMachImage, dest: str, count: u64) -> IntelMachImage needs { std.sys.Fs, std.os.Libc } fails { blood.dev.BackendFault } {
++pub fn freeze_selected_intel(image: IntelMachImage, dest: str, count: u64, provider: str) -> IntelMachImage needs { std.sys.Fs, std.os.Libc } fails { blood.dev.BackendFault } {
+     if count == 0 || count > 4294967295u64 || !image.receipt_ready() || !dest.starts_with("/") || image.path() == dest ||
+         dest.contains("\0") || (try std.sys.Fs.lstat(dest)).is_ok() { fail invalid("expected a fresh selected Intel Test destination") }
++    let runtime = pin_provider_dir_for_dlopen(image.provider_dir())?
++    defer close_pinned_provider(move runtime)
++    if runtime.canonical_root != image.provider_dir() || !pinned_test_provider_matches(runtime,provider,false) { fail invalid("Intel Test provider changed before freeze") }
+     let parent = std.path.parent(dest) ?? fail invalid("missing Intel Test snapshot parent")
+     let dir = match (try blood.dev.open_private_dir(parent)) { .Ok(d) => move d, .Err(e) => fail invalid(e.reason) }
+     defer std.os.DirFd.close_quiet(move dir)
+@@ -41,13 +59,14 @@ pub fn freeze_selected_intel(image: IntelMachImage, dest: str, count: u64) -> In
+     std.os.fchmod(readonly.borrow().raw_fd(),0o500u32) ?? fail io_fault("set read-only Intel Test mode")
+     let frozen = match (try blood.dev.hash_fd_bounded(readonly,dest,.None,blood.dev.INTEL_SNAPSHOT_LIMIT)) { .Ok(h) => h.hex(), .Err(e) => fail invalid(e.reason) }
+     if runtime_digest(image.path())? != frozen { fail invalid("Intel Test snapshot differs from source generation") }
+-    result.format = "${FROZEN_INTEL_TEST}${frozen}:$count"
++    if !provider_still_pinned(runtime) { fail invalid("Intel Test provider changed while freezing image") }
++    result.format = "${FROZEN_INTEL_TEST}${frozen}:${provider}:$count"
+     result
+ }
+ 
+ /// No public constructor, and no shared packed/IPC schema with an ordinary
+ /// Program. Only the selected-image conversion constructs this wrapper.
+-pub struct IntelFrozenTestReceipt { priv image: IntelJitReceipt }
++pub struct IntelFrozenTestReceipt { priv image: IntelJitReceipt, priv provider: str }
+ 
+ pub fn selected_intel_jit(i: IntelMachImage) -> IntelFrozenTestReceipt needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+     if !i.selected_ready() { fail invalid("ordinary Intel Program is not a selected Test") }
+@@ -55,11 +74,11 @@ pub fn selected_intel_jit(i: IntelMachImage) -> IntelFrozenTestReceipt needs { s
+     let normal = IntelMachImage { inner: i.inner.clone() }
+     let receipt = intel_jit_image(normal)?
+     if receipt.digest != expected { fail invalid("frozen selected Intel Test changed") }
+-    IntelFrozenTestReceipt { image: move receipt }
++    IntelFrozenTestReceipt { image: move receipt, provider: selected_provider_hash(i) }
+ }
+ 
+ pub fn run_frozen_intel_resident(r: IntelFrozenTestReceipt, cmds: Vec<std.sys.Command>, width: u64) -> RunWorkerResult needs { std.os.Libc } {
+-    run_intel_worker_checked(r.image,cmds,width,true)
++    run_intel_worker_checked(r.image,cmds,width,true,r.provider)
+ }
+ 
+ /// Explicit JIT-off / host-effects lane. The executable is not reported as a
+@@ -70,7 +89,7 @@ pub fn run_selected_intel_exec(r: IntelFrozenTestReceipt, cmds: Vec<std.sys.Comm
+     if !blood.dev.intel_selected_host() || i.schema != INTEL_JIT_SCHEMA || width == 0 || width > 64 || cmds.len() == 0 || cmds.len() > 256 { return .Declined("ineligible Intel signed Test window") }
+     let pin = match (try pin_provider_dir_for_dlopen(i.root)) { .Ok(p) => move p, .Err(e) => return .Declined(blood.dev.fault_text(e)) }
+     defer close_pinned_provider(move pin)
+-    if pin.canonical_root != i.root || !provider_still_pinned(pin) { return .Declined("Intel selected provider changed") }
++    if pin.canonical_root != i.root || !pinned_test_provider_matches(pin,r.provider,true) { return .Declined("Intel selected provider changed") }
+     let parent = std.path.parent(i.path) ?? return .Declined("Intel Test has no private parent")
+     let leaf = std.path.file_name_in(.Posix,i.path) ?? return .Declined("Intel Test has no leaf")
+     let dir = match (try blood.dev.open_private_dir(parent)) { .Ok(d) => move d, .Err(e) => return .Declined(e.reason) }
+diff --git a/compiler/emit/dev/intel_selection.blood b/compiler/emit/dev/intel_selection.blood
+index 2eb3700..d63ac8c 100644
+--- a/compiler/emit/dev/intel_selection.blood
++++ b/compiler/emit/dev/intel_selection.blood
+@@ -38,9 +38,15 @@ priv fn dev_intel_test_slots(c: DevContract) -> u64 {
+     }
+ }
+ 
+-priv fn dev_intel_test_result(move published: DevPublished, dest: str, count: u64) -> DevPublished needs { std.os.Libc, std.sys.Fs } fails { EmitFault } {
++priv fn dev_intel_test_result(move published: DevPublished, dest: str, count: u64, provider_stamp: blood.Hash) -> DevPublished needs { std.os.Libc, std.sys.Fs } fails { EmitFault } {
+     let .MacX64(live) = published.image else { fail EmitFault.BodyGap { item: "Intel Test", reason: "wrong selected image" } }
+-    let frozen = try { blood.dev_arm64.freeze_selected_intel(live,dest,count)? } catch { e => fail dev_arm64_error(e) }
++    // The frozen executable must keep its original provider too. A later
++    // internally consistent replacement must not change an already prepared test.
++    let saved = dev_darwin_provider_receipt(live.provider_dir()) ?? fail EmitFault.BodyGap { item: "Intel Test", reason: "missing selected provider receipt" }
++    if dev_digest("b2.k2.macos-x64.provider-receipt.v1",saved) != provider_stamp {
++        fail EmitFault.BodyGap { item: "Intel Test", reason: "selected provider receipt changed before freeze" }
++    }
++    let frozen = try { blood.dev_arm64.freeze_selected_intel(live,dest,count,saved.digest)? } catch { e => fail dev_arm64_error(e) }
+     published.image = .MacX64(move frozen)
+     published
+ }
+@@ -135,7 +141,7 @@ priv fn dev_intel_selection_cold(mut cs: blood.query.QuerySession, mut selection
+     let stats = idx.image.stats()
+     dev_stats("backend=dev-macos-x64 mode=cold route=query indexed=$indexed functions=${stats.functions_compiled} bytes=${stats.bytes_compiled} pages=${stats.pages_rehashed} total_ns=${std.rt.monotonic_ns() - start}")
+     let published = dev_intel_k2_result(move idx.image,built.pin,move tool,move cc,primary,runtime)
+-    if testing { return dev_intel_test_result(move published,dest,count)? }
++    if testing { return dev_intel_test_result(move published,dest,count,idx.state.receipt)? }
+     published
+ }
+ 
+@@ -186,6 +192,6 @@ priv fn dev_intel_selection_reuse(mut cs: blood.query.QuerySession, c: DevContra
+     } else if !dev_intel_pin_current(pin) || dev_generation(st.path) != .Some(before) { return .None }
+     dev_stats("backend=dev-macos-x64 mode=$mode route=query indexed=true functions=$n bytes=$bytes pages=$pages total_ns=${std.rt.monotonic_ns() - start}")
+     let published = dev_intel_k2_result(move idx.image,pin,move tool,move cc,idx.state.primary,idx.state.runtime)
+-    if testing { return .Some(dev_intel_test_result(move published,snapshot,count)?) }
++    if testing { return .Some(dev_intel_test_result(move published,snapshot,count,idx.state.receipt)?) }
+     .Some(published)
+ }
+diff --git a/compiler/runner/intel_selected_exec.blood b/compiler/runner/intel_selected_exec.blood
+index 80e1e0c..bf38fed 100644
+--- a/compiler/runner/intel_selected_exec.blood
++++ b/compiler/runner/intel_selected_exec.blood
+@@ -39,7 +39,7 @@ pub fn intel_run_selected(plan: IntelSelectedRun, cmds: Vec<std.sys.Command>, wi
+ 
+ pub fn intel_stats(rows: IntelSelectedRows, elapsed: u64) -> bool needs { std.os.Libc } {
+     let path = blood.drive_core.env_text("BLOOD_DEV_STATS")
+-    if !blood.drive_core.dev_stats_path_ok(path) { return true }
++    if !blood.drive_core.dev_stats_path_ok(path) || !blood.drive_core.dev_capture_process() { return true }
+     let what = if rows.jit { "jit" } else { "exec" }
+     let n = rows.rows.len(); let nj = if rows.jit { n } else { 0u64 }; let ne = n - nj
+     let line = "runner=$what pid=${rows.pid} cases=$n jit_cases=$nj standalone=$ne run_ns=${rows.run_ns} elapsed_ns=$elapsed backend=dev-macos-x64\n"

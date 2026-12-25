@@ -30,9 +30,9 @@ selected() {
     grep -q '^backend=dev-macos-x64 mode=' stats
     awk -F '\t' -v lane="$lane" 'NR != 1 || $1 != lane { bad=1 } END { exit (bad || NR != 1) }' capture
     if [[ $lane == jit ]]; then
-        grep -Eq '^runner=macos-x64-jit pid=[1-9][0-9]* cases=1 ' stats.runner
+        grep -Eq '^runner=jit pid=[1-9][0-9]* cases=1 jit_cases=1 standalone=0 .* backend=dev-macos-x64$' stats.runner
     else
-        [[ ! -e stats.runner ]]
+        grep -Eq '^runner=exec pid=0 cases=1 jit_cases=0 standalone=1 .* backend=dev-macos-x64$' stats.runner
     fi
 }
 

@@ -15,6 +15,8 @@ patch adjusts deployment parsing, static archives, native linker architecture, a
 the compiler's sealed std archives. Keep the x86-64 generic CPU baseline for the
 portable compiler and SDK distribution.
 
+**Primary runtime qualification: Intel macOS 14.8.2 (23J126).** See the [exact Sonoma qualification](SONOMA-14.8.2.md) and [compatible toolchain](SONOMA-1482-TOOLCHAIN.md). The 14.0 deployment floor remains, but 15/26 CI is only diagnostic, not Sonoma execution.
+
 **Status:** implementation in progress. Source-side checks are not proof of a usable
 Intel compiler. Acceptance requires bootstrapping full upstream sources, self-building
 natively, building a standalone program and running its tests, building all Native Kit

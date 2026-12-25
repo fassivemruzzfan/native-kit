@@ -44,6 +44,14 @@ run_mode() {
     esac
     /usr/bin/codesign --verify --strict live
     bash "$here/verify-macho.sh" live
+    # Prove that the original app functions, not merely an unrelated reachable unit,
+    # own editable machine-code bodies in this executable. The provider cannot satisfy this.
+    if [[ "$mode" == cold ]]; then
+        python3 -B "$here/tests/starter-direct/verify_slots.py" live --controls > "$mode.app-slots.json"
+    else
+        python3 -B "$here/tests/starter-direct/verify_slots.py" live > "$mode.app-slots.json"
+    fi
+    printf 'native host=%s app-slots=%s\n' "$version" "$(cat "$mode.app-slots.json")"
     printf 'hello from %s\n' "$expected" >expected
     ./live >actual; cmp expected actual
     cat stats
@@ -70,6 +78,8 @@ if build "$tmp/live" >type-error.json; then echo 'invalid type edit succeeded' >
 jq -e '.ok==false' type-error.json >/dev/null; preserved
 cp good.blood demo/main.blood
 reject "$tmp/live" --opt 2; preserved
+# A supported but non-host ISA must not reuse the same-path Intel build or mutate its seal.
+BLOOD_DEV_BACKEND=x64 reject "$tmp/live" --target macos-arm64; preserved
 reject "$tmp/absent" --symbols; test ! -e absent; preserved
 BLOOD_DEV_BACKEND=llvm reject "$tmp/absent"; test ! -e absent; preserved
 # Stats deliberately bypass the finished artifact cache. Exercise that cache

@@ -43,12 +43,14 @@ intel_host() {
     osver=$(sw_vers -productVersion)
     [[ "${osver%%.*}" -ge 14 ]] || die "macOS 14 or newer is required"
     printf 'native host: %s %s\n' "$(uname -sm)" "$osver"
-    # Calling the Xcode toolchain binary directly bypasses the /usr/bin
-    # shim that normally selects the SDK containing libSystem and libm.
-    SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
-    [[ -d "$SDKROOT" ]] || die "macOS SDK unavailable: $SDKROOT"
-    export SDKROOT
     export MACOSX_DEPLOYMENT_TARGET=14.0 BLOOD_CPU=generic
+    # Calling the absolute Xcode clang executable does not establish an SDK
+    # automatically. Without its sysroot even libSystem aliases such as -lm
+    # can be missing at the last link after hundreds of successful objects.
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path) || die "cannot resolve macOS SDK"
+    [[ -d "$SDKROOT" && -r "$SDKROOT/usr/lib/libSystem.tbd" ]] || die "invalid macOS SDK: $SDKROOT"
+    export SDKROOT
+    printf 'native macOS SDK: %s\n' "$SDKROOT"
 }
 source_receipt() {
     local action=$1 file=$2; shift 2
@@ -217,8 +219,9 @@ case "$1" in
             "compiler/emit/native_dev_tests.blood|Intel Darwin backend is an internal typed target" \
             "compiler/emit/dev/intel_index_tests.blood|Intel Mach-O stream ABI isolates" \
             "compiler/emit/dev/intel_index_tests.blood|Intel Mach-O atomic receipt rejects" \
-            "compiler/emit/dev/intel_selection_tests.blood|K2 Intel accepts singleton builds" \
+            "compiler/emit/dev/intel_selection_tests.blood|K2 Intel Program cannot be admitted" \
             "compiler/runner/selected_test_exec_tests.blood|K2 Intel JIT requires isolated tests" \
+            "compiler/emit/emit_ir_macos_bundle_tests.blood|standalone macOS bundles select the native SDK" \
             "compiler/emit/dev_incremental_tests.blood|dev_lower_input and dev_stage_units inline leaves, record deps, and fail closed" \
             "compiler/comptime/wx_tests.blood|Darwin native comptime selects" \
             "compiler/comptime/wire_tests.blood|tagged cell frees its owned fields once and retry fails closed NullPointer" \

@@ -2,7 +2,7 @@
 
 The following checks distinguish source-level results, cross-emitted object results,
 and actual runtime validation. The target is a full upstream Blood compiler plus native-kit
-on genuine x86_64 macOS 14.0+.
+on genuine x86_64 macOS 14.8.2 (23J126), with the existing 14.0 deployment floor.
 
 | Check | Result |
 | --- | --- |
@@ -20,6 +20,9 @@ on genuine x86_64 macOS 14.0+.
 | Local full compiler self-build | Linux cloud host has 9.7 GiB RAM and no swap; full seed source build exited 137. Separate allocator-controlled retry received SIGKILL without diagnostic; cause cannot be identified from exit alone. Public CI uses a 16 GiB Linux host. A guarded disposable test-body projection is opt-in and never substitutes for the full native self-build/test source. |
 
 ## Real runtime gates
+
+- Primary acceptance is now [exact physical Intel macOS 14.8.2](compiler/SONOMA-14.8.2.md), not later macOS versions. The exact target host is not currently connected.
+- The later native Intel 15.8.3 job assembled the full compiler IR but failed its final `-lm` link ([receipt](https://github.com/fassivemruzzfan/native-kit/actions/runs/51625902076/job/159613631160)). Explicit SDK discovery is now implemented; a real cross-driver control confirmed the failure and repair, and the [native seed continuation](https://github.com/fassivemruzzfan/native-kit/actions/runs/51803542751) is pending.
 
 - **Native standalone media passed** on genuine Intel macOS 26.7.3 (Apple Clang 21): [Actions receipt](https://github.com/fassivemruzzfan/native-kit/actions/runs/51618110002/job/159546847146). The native retry and enforced software H.264 and HEVC test outputs passed independent FFmpeg decoding and frame-content checks. This does not certify hardware encoders, Sonoma 14.0, or the full SDK.
 - **Hosted full-source Linux bootstrap passed** on an earlier port snapshot, including a 279-shard Intel cross-IR export: [Actions receipt](https://github.com/fassivemruzzfan/native-kit/actions/runs/51611109626/job/159523310330). Native Intel compiler acceptance remains independent. The earlier native link failed with an external function-name subtraction relocation and inline assembly error ([sanitized exact diagnostic](https://github.com/fassivemruzzfan/native-kit/actions/runs/51620823655/job/159555934094)), the same failure reproduced and corrected by patch 0006. A whole updated native compiler run is still required. The second hosted Linux bootstrap with 0006 applied also passed, exporting 279 shards ([corrected candidate](https://github.com/fassivemruzzfan/native-kit/actions/runs/51616103641/job/159540072087)); its native link/run is a separate gate.

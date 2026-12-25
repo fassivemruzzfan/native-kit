@@ -1,0 +1,159 @@
+name: Relink verified Intel seed for Sonoma testing
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/sonoma-seed-continuation.yml']
+  workflow_dispatch:
+
+# Reuse the exact previously exported 26-patch compiler. The changed script
+# only configures Apple's SDK for the native link; never mix different patches.
+# This produces a bootstrap input for the exact Sonoma machine, not a release.
+permissions: {}
+concurrency:
+  group: exact-d24ca9a-sdkroot-seed
+  cancel-in-progress: false
+
+jobs:
+  identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Require the original export, failed linking job and immutable archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json, os, urllib.request
+          repo = "fassivemruzzfan/native-kit"
+          source = "d24ca9a6769cc3de99c930f5f95e742cc702b816"
+          digest = "sha256:d9b913d5814d5274366102bca5924a83c2f08891091ed27be238b03416bebdf1"
+          run, job, artifact, rid = 51625902076, 159613631160, 17789303357, 1510255649
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit("Refused continuation: " + reason)
+          require(os.environ["GITHUB_REPOSITORY"] == repo, "wrong repository")
+          def get(suffix):
+              req = urllib.request.Request("https://api.github.com/repos/" + repo + "/" + suffix,
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  return json.load(response)
+          original = get(f"actions/runs/{run}")
+          require(original["id"] == run and original["head_sha"] == source and
+                  original["head_branch"] == "main" and original["head_repository"]["id"] == rid and
+                  original["event"] == "push" and original["status"] == "completed" and
+                  original["conclusion"] == "failure", "wrong original run")
+          jobs = get(f"actions/runs/{run}/jobs?filter=latest&per_page=100")["jobs"]
+          require(any(j["id"] == 159599618724 and j["name"] == "bootstrap-linux" and
+                      j["conclusion"] == "success" for j in jobs), "Linux export not successful")
+          require(any(j["id"] == job and j["name"] == "native-intel" and j["run_id"] == run and
+                      j["conclusion"] == "failure" and any(s["name"] == "Real x86_64 runner and native patched compiler"
+                      and s["conclusion"] == "failure" for s in j["steps"]) for j in jobs),
+                  "wrong Intel compile step, or original run was retried")
+          a = get(f"actions/artifacts/{artifact}")
+          require(a["id"] == artifact and a["name"] == "blood-intel-bootstrap" and not a["expired"] and
+                  a["size_in_bytes"] == 165353605 and a["digest"] == digest and
+                  a["workflow_run"]["id"] == run and a["workflow_run"]["head_sha"] == source and
+                  a["workflow_run"]["head_repository_id"] == rid, "wrong, expired or changed artifact")
+          print(f"Verified source {source}, run {run}, failed native job {job}, artifact {artifact} {digest}.")
+
+  relink:
+    needs: identity
+    runs-on: macos-15-intel
+    timeout-minutes: 100
+    permissions:
+      actions: read
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      BLOOD_CPU: generic
+      BLOOD_THREADS: '1'
+      BLOOD_JOBS: '1'
+      COPYFILE_DISABLE: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: '252a383d56c30ae88e00173bf08af64b0d29a639'
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Prove the compiler inputs are identical and the linker sees Apple's SDK
+        run: |
+          set -euo pipefail
+          src=d24ca9a6769cc3de99c930f5f95e742cc702b816
+          fix=252a383d56c30ae88e00173bf08af64b0d29a639
+          test "$(git rev-parse HEAD)" = "$fix"
+          test "$(git rev-parse 'HEAD^')" = "$src"
+          git diff --exit-code "$src" "$fix" -- . ':(exclude)compiler/bootstrap.sh' ':(exclude).github/workflows/intel.yml'
+          test "$(uname -sm)" = "Darwin x86_64"
+          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
+          sw_vers; xcodebuild -version; xcrun clang --version
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          test -r "$SDKROOT/usr/lib/libSystem.tbd"
+          export SDKROOT
+          printf 'SDKROOT=%s\n' "$SDKROOT" >> "$GITHUB_ENV"
+          cc="$(xcrun --find clang)"
+          probe="$RUNNER_TEMP/sdkroot-smoke"
+          mkdir "$probe"
+          printf '%s\n' 'extern double sin(double); volatile double input;' \
+            'int main(void) { return sin(input) != 0.0; }' > "$probe/math.c"
+          "$cc" --target=x86_64-apple-macosx14.0 -fno-builtin -c "$probe/math.c" -o "$probe/math.o"
+          "$cc" --target=x86_64-apple-macosx14.0 -o "$probe/math" "$probe/math.o" -lm
+          bash compiler/verify-macho.sh "$probe/math"
+          "$probe/math"
+      - name: Download and verify old IR bytes, not the current branch's output
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          file="$RUNNER_TEMP/original-ir.zip"
+          curl --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --connect-timeout 15 --max-time 300 --max-filesize 165353605 \
+            -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' \
+            'https://api.github.com/repos/fassivemruzzfan/native-kit/actions/artifacts/17789303357/zip' -o "$file"
+          test "$(stat -f%z "$file")" = 165353605
+          (cd "$RUNNER_TEMP" && printf '%s  original-ir.zip\n' \
+            d9b913d5814d5274366102bca5924a83c2f08891091ed27be238b03416bebdf1 | shasum -a 256 -c -)
+      - name: Extract only the pinned compressed IR and its digest
+        shell: python
+        run: |
+          import os, pathlib, shutil, stat, zipfile
+          work = pathlib.Path(os.environ["RUNNER_TEMP"])
+          dest = work / "verified-input"
+          dest.mkdir()
+          limits = {"SHA256SUMS.txt": 4096, "blood-x86_64-ir.tar.gz": 165353605}
+          with zipfile.ZipFile(work/"original-ir.zip") as z:
+              items = z.infolist()
+              if len(items) != len(limits) or {i.filename for i in items} != set(limits):
+                  raise SystemExit("Unexpected archive members or duplicates")
+              for i in items:
+                  if not 0 < i.file_size <= limits[i.filename] or stat.S_IFMT(i.external_attr >> 16) not in (0, stat.S_IFREG):
+                      raise SystemExit("Unexpected archive member type or size")
+                  with z.open(i) as inp, (dest/i.filename).open("xb") as out:
+                      shutil.copyfileobj(inp, out)
+      - name: Relink original shards with explicit SDK and smoke-test the resulting Intel seed
+        run: |
+          set -euo pipefail
+          bash compiler/bootstrap.sh link-ir "$RUNNER_TEMP/verified-input/blood-x86_64-ir.tar.gz" "$RUNNER_TEMP/linked"
+          (cd "$RUNNER_TEMP/linked/transfer" && shasum -a 256 -c SHA256SUMS.txt)
+          mkdir "$RUNNER_TEMP/seed-smoke"
+          tar -xzf "$RUNNER_TEMP/linked/transfer/blood-x86_64.tar.gz" -C "$RUNNER_TEMP/seed-smoke"
+          blood="$RUNNER_TEMP/seed-smoke/blood"
+          codesign --force --sign - --timestamp=none "$blood"
+          codesign --verify --strict "$blood"
+          bash compiler/verify-macho.sh "$blood"
+          "$blood" --json --version | tee "$RUNNER_TEMP/seed-version.json"
+          jq -e '(.version | type) == "string" and (.version | length) > 0' "$RUNNER_TEMP/seed-version.json"
+      - name: Save intermediate bootstrap input for an exact Intel Sonoma 14.8.2 run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: blood-intel-d24ca9a-seed-for-sonoma
+          path: ${{ runner.temp }}/linked/transfer/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+      - name: State the evidence boundary
+        run: |
+          printf 'Seed linked, Mach-O envelope checked, --version ran on Intel macOS %s. Not a full compiler/SDK or macOS 14.8.2 runtime validation.\n' "$(sw_vers -productVersion)" >> "$GITHUB_STEP_SUMMARY"

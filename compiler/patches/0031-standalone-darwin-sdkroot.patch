@@ -1,0 +1,65 @@
+diff --git a/compiler/emit/emit_ir.blood b/compiler/emit/emit_ir.blood
+index 8e26d237679d479382f5983b7ef9fb71e9ea5417..93457a1d9620aef1b8450902781302aadd01f703 100644
+--- a/compiler/emit/emit_ir.blood
++++ b/compiler/emit/emit_ir.blood
+@@ -15,6 +15,12 @@ priv fn emit_ir_bootstrap() -> str {
+     out.push("cd \"$$(dirname \"$$0\")\"\nCC=$${CC:-$$(sed -n 's/^cc-path: //p' MANIFEST.txt)}\n[ -n \"$$CC\" ] && command -v \"$$CC\" >/dev/null 2>&1 || CC=clang\nexport CC\n")
+     out.push("CFLAGS=$$(sed -n 's/^cflags: //p' MANIFEST.txt)\nexport CFLAGS\n")
+     out.push("LINK_TARGET=\"\"\nfor f in $$CFLAGS; do\n    case \"$$f\" in\n        --target=*-apple-macosx[0-9]*) LINK_TARGET=\"$$f\" ;;\n        --target=*) LINK_TARGET=\"\" ;;\n    esac\ndone\n")
++    // An absolute Xcode clang may omit its SDK. Never replace a caller's SDK
++    // or run Apple's tool while cross-compiling a Darwin bundle on another OS.
++    out.push("if [ -n \"$$LINK_TARGET\" ] && [ -z \"$${SDKROOT:-}\" ] && [ \"$$(uname -s)\" = Darwin ]; then\n")
++    out.push("    SDKROOT=$$(xcrun --sdk macosx --show-sdk-path) || { echo \"bootstrap: xcrun could not resolve the macOS SDK; set SDKROOT\" >&2; exit 1; }\n")
++    out.push("    case \"$$SDKROOT\" in /?*) [ -d \"$$SDKROOT\" ] ;; *) false ;; esac || { echo \"bootstrap: xcrun returned an invalid macOS SDK path; set SDKROOT\" >&2; exit 1; }\n")
++    out.push("    export SDKROOT\nfi\n")
+     out.push("J=$${JOBS:-$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}\nrm -rf .obj && mkdir -p .obj\n")
+     out.push("sed -n 's/^\\([0-9][0-9][0-9][0-9]-[^ ]*\\.ll\\) [0-9].*/\\1/p' MANIFEST.txt | xargs -P \"$$J\" -I {} sh -c 'exec \"$$CC\" -c $$CFLAGS \"$$1\" -o \".obj/$$1.o\"' _ {}\n")
+     out.push("(\n    set -f\n    ni=0\n    cur_flags=\"\"\n    while IFS= read -r line || [ -n \"$$line\" ]; do\n")
+diff --git a/compiler/emit/emit_ir_macos_bundle_tests.blood b/compiler/emit/emit_ir_macos_bundle_tests.blood
+index 4932ecc32cdc3aac4926bff259b041575fd9841d..b73d554f1b331a1f4ad1253ffa379dd9e4495a91 100644
+--- a/compiler/emit/emit_ir_macos_bundle_tests.blood
++++ b/compiler/emit/emit_ir_macos_bundle_tests.blood
+@@ -91,3 +91,43 @@ test "emit_ir: bundle transfer: nonportable Darwin library inputs are refused be
+         }
+     }
+ }
++
++// Exercise the actual exported script rather than duplicating its conditional.
++// All host/SDK discovery and clang invocations are observed in a child process;
++// this neither requires Xcode nor mutates the environment of another test.
++test "emit_ir: standalone macOS bundles select the native SDK without poisoning cross builds" {
++    if std.os.target_os() > 1u8 { return }
++    provide { std.os.Libc } {
++        let dir = blood.drive_core.scratch_work_dir("emit-ir-standalone-sdk")?
++        defer { std.os.remove_all(dir) ?? () }
++        std.os.mkdir_all("$dir/mock")?
++        std.os.mkdir_all("$dir/Selected SDK")?
++        let disk = blood.drive_core.system_disk()
++        let unit = EmittedUnit { name: "demo", ir: "; single mocked shard\n", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "abcd", shared: [] }
++        for (name, target, triple) in [
++            ("mac", "x86_64-apple-darwin", "x86_64-apple-macosx14.0"),
++            ("lin", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"),
++        ] {
++            let flag = "--target=$triple"
++            let cc = CcIdentity { version: "clang", target: target.clone(), flags: [flag.clone()] }
++            let manifest = "target: $target\ncflags: $flag\n"
++            let _ = emit_ir_files(mut disk, "$dir/$name", target, cc, NativeLinkSpec {}, mut manifest, [unit.clone()])?
++        }
++        let tools: Vec<(str, str)> = [
++            ("uname", "#!/bin/sh\nset -eu\ntest \"$$#\" = 1; test \"$$1\" = -s\nprintf '%s\\n' \"$$HOST_KIND\"\n"),
++            ("xcrun", "#!/bin/sh\nset -eu\ntest \"$$#\" = 3; test \"$$1\" = --sdk; test \"$$2\" = macosx; test \"$$3\" = --show-sdk-path\nprintf 'x\\n' >> \"$$XCRUN_LOG\"\ntest \"$$SDK_REPLY\" != FAIL || exit 7\nprintf '%s\\n' \"$$SDK_REPLY\"\n"),
++            ("cc", "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$${SDKROOT-UNSET}\" >> \"$$CC_LOG\"\nwhile test \"$$#\" -gt 1; do\n    if test \"$$1\" = -o; then : > \"$$2\"; exit 0; fi\n    shift\ndone\nexit 8\n"),
++        ]
++        for (name, body) in tools { blood.drive_core.disk_replace(mut disk, "$dir/mock/$name", std.bytes.of_str(body))? }
++        let check = "set -eu\nroot=$$1\nexport PATH=\"$$root/mock:$$PATH\" CC=\"$$root/mock/cc\" JOBS=1\nexport XCRUN_LOG=\"$$root/xcrun.log\" CC_LOG=\"$$root/cc.log\"\nchmod +x \"$$root/mock/uname\" \"$$root/mock/xcrun\" \"$$CC\"\n"
++        check.push("check_ok() (\n    bundle=$$1; export HOST_KIND=$$2 SDK_REPLY=\"$$root/Selected SDK\"\n    unset SDKROOT\n    if test \"$$3\" != UNSET; then export SDKROOT=\"$$3\"; fi\n    : > \"$$CC_LOG\"; : > \"$$XCRUN_LOG\"\n    /bin/sh \"$$root/$$bundle/bootstrap.sh\"\n    test \"$$(cat \"$$CC_LOG\")\" = \"$$(printf '%s\\n%s\\n' \"$$4\" \"$$4\")\"\n    test \"$$(wc -l < \"$$XCRUN_LOG\")\" -eq \"$$5\"\n)\n")
++        check.push("check_ok mac Darwin UNSET \"$$root/Selected SDK\" 1\ncheck_ok mac Darwin '' \"$$root/Selected SDK\" 1\ncheck_ok mac Darwin \"$$root/Caller Override\" \"$$root/Caller Override\" 0\ncheck_ok mac Linux UNSET UNSET 0\ncheck_ok mac Linux \"$$root/Cross SDK\" \"$$root/Cross SDK\" 0\ncheck_ok lin Darwin UNSET UNSET 0\n")
++        check.push("for reply in FAIL '' / relative \"$$root/Absent SDK\"; do\n    export HOST_KIND=Darwin SDK_REPLY=\"$$reply\"; unset SDKROOT\n    : > \"$$CC_LOG\"; : > \"$$XCRUN_LOG\"\n    if /bin/sh \"$$root/mac/bootstrap.sh\" 2>\"$$root/error\"; then exit 9; fi\n    grep -q 'bootstrap: xcrun' \"$$root/error\"\n    test ! -s \"$$CC_LOG\"\n    test \"$$(wc -l < \"$$XCRUN_LOG\")\" -eq 1\ndone\n")
++        let result: std.sys.Output = provide { std.sys.SystemProcess } {
++            std.sys.Process.run_status(std.sys.argv_command(["/bin/sh", "-c", check, "_", dir.clone()]))?
++        }
++        if blood.drive_core.exit_code(result.status) != 0u32 {
++            fail std.sys.io(.Invalid, "standalone SDK selection matrix failed (${result.status}): ${result.stderr}")
++        }
++    }
++}
