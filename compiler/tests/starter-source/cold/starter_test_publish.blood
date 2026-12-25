@@ -1,0 +1,128 @@
+/// Focused test-only real selected Test publication; never claim Linux as native Darwin.
+namespace blood.emit;
+priv fn sp_publish_test(base:str,store:str,key:str,clang:str) needs { std.sys.Fs, std.os.Libc } fails { StarterPublishFault,EmitFault,blood.dev.Fallback,blood.dev.BackendFault } {
+    let (prog,link) = try { blood.query.starter_restore_test_program("$base/query",store,key)? } catch { blood.query.StarterTestRestoreFault { why } => fail sp_bad(why) }
+    let .Tests {tests} = link.request.roots else { fail sp_bad("not a Test request") }
+    let .Tests {cases,dispatch_unit} = prog.entry else {fail sp_bad("not a closed Test")}
+    let .Tests(root_ids) = dev_roots(prog)? else { fail sp_bad("not projected Test roots") }
+    if tests.len()!=1 || cases.len()!=1 || root_ids.len()!=1 || !prog.unit_by_id.contains(cases[0].unit_id) || dispatch_unit>=prog.units.len() || link.request.target!=prog.target || !(dev_program_backend(prog.target) is .Some(.MacX64)) || !(prog.rt_mode is .Program) {fail sp_bad("wrong Test closure")}
+    let entry=tests[0]
+    let case_id=root_ids[0]
+    let ds=prog.units[dispatch_unit]
+    if ds.content!=blood.link.dispatch_hash([cases[0].run_id]) {fail sp_bad("wrong canonical Test dispatch body")}
+    let ctx_labels=emit_program_label_map(prog)
+    let cs0=emit_unit_syms(cases[0].unit_id,ctx_labels)?
+    let dsyms=emit_unit_syms(ds.id,ctx_labels)?
+    let dispatch_sym="_${compiler.sym_ident(compiler.unit_sym_text(dsyms.fn_sym))}"
+    std.os.print("canonical dispatch $dispatch_sym for selected case, source digest=${ds.content.hex()}\n") ?? ()
+    let sources = Map.new<blood.link.UnitId,compiler.UnitSource>()
+    let rows=Map.new<str,blood.Hash>()
+    let dir=DevDirectory { provider:selection_provider(link) }
+    let stamp_buf: Vec<u8> = []
+    let hasher=std.hash.Blake3.derive_key_from_cv(DEV_BODY_CV)
+    for row in link.units {
+        let stamp=selected_stamp_into_with(row,sources,mut stamp_buf,mut hasher)
+        dir.bodies.insert(row.memo,DevBody { symbol:"",owner:row.owner.clone(),stamp,signature:row.signature,uses:0 })
+        if row.name.pkg=="demo" && row.name.ns=="demo" {
+            let label=blood.ingest.vis_label(row.name.label)
+            if label=="greets" || label=="greet" {
+                if rows.contains(label) { fail sp_bad("duplicate source function") }
+                if label=="greets" && (blood.query.as_lineage(row.key.id)!=entry || row.memo!=case_id || row.id!=cases[0].unit_id) {fail sp_bad("different app") }
+                rows.insert(label.clone(),row.memo)
+            }
+        }
+    }
+    if dir.bodies.len()!=link.units.len() || rows.len()!=2u64 {fail sp_bad("incomplete source selection")}
+    let start=std.rt.monotonic_ns()
+    let pre=dev_closure_labels_with(prog,.None)?
+    let planned=std.rt.monotonic_ns()
+    let checked=dev_checked_closure(prog,move pre)?
+    if checked.decline!="" {fail sp_bad(checked.decline)}
+    let verified=std.rt.monotonic_ns()
+    let cc=dev_provider_cc(clang,prog.target)?
+    let self_path=(try std.os.self_path()).ok() ?? fail sp_bad("self path")
+    let me=std.sys.Fs.read_regular_bounded_nofollow(self_path,536870912u64) ?? fail sp_bad("cannot identify real emitter")
+    let id=BinaryIdentity.from_self_bytes(me.into_vec(), "")?
+    let bundle=dev_bundle_summary(prog)
+    let work="$base/provider-work"
+    std.sys.Fs.make_dir_all(work.clone()) ?? fail sp_bad("create working dir")
+    let (_,inp,_,_)=emit_build_direct_input(move prog,.Test,clang,cc,work,id.emitter,1u64,.None)?
+    // No global caches or external Layer-1 are consulted by this isolated check.
+    inp.host_cache_access=.ReadOnly
+    // Upstream deliberately omits dispatch_unit from fn_units: entry.ll itself defines
+    // the canonical ABI dispatcher. Require its real generated definition + case-zero branch.
+    let testcase=rows.get_cloned("greets") ?? fail sp_bad("case row not named")
+    let cname=compiler.unit_sym_text(cs0.fn_sym)
+    let dname=compiler.unit_sym_text(dsyms.fn_sym)
+    if !inp.entry_unit.ir.contains("define hidden fastcc i8 $dname(") || !inp.entry_unit.ir.contains("i64 0, label %bb_1") || !inp.entry_unit.ir.contains("call fastcc i8 $cname(") {fail sp_bad("canonical generated entry did not dispatch case zero to the original greets")}
+    std.sys.Fs.write("$base/test-entry.ll",std.bytes.of_str(inp.entry_unit.ir)) ?? fail sp_bad("save actual source provider entry")
+    let project=dev_project_checked(bundle,move checked,move inp,move sources,.SelectionClosed,mut dir,start,planned,verified)?
+    if project.objects.len()<2u64 || !(project.request.source.rt.mode is .Program) || project.request.source.rt.target!="x86_64-apple-darwin" {fail sp_bad("wrong selected result")}
+    for label in ["greets","greet"] {
+        let memo=rows.get_cloned(label) ?? fail sp_bad("lost original row")
+        let entry=dir.bodies.get_cloned(memo) ?? fail sp_bad("source row missing")
+        if entry.symbol=="" {fail sp_bad("$label was diverted to provider/LLVM")}
+        let any=0u64
+        for obj in project.objects {
+            if obj.symbols.len()>0u64 && obj.symbols[0].name==entry.symbol {
+                any+=1u64
+                if !(obj.target is .X86_64) || obj.text.len()<2u64 {fail sp_bad("no app machine body")}
+                sp_write(base,"$label.cold.objpack",blood_core.packed(obj))?
+                let bytes=(try compiler.macho64_object_bytes(obj)).ok() ?? fail sp_bad("Mach-O rejected real cold $label")
+                sp_write(base,"$label.cold.o",bytes)?
+            }
+        }
+        if any!=1u64 {fail sp_bad("app $label not uniquely in the actual native partition")}
+        std.os.print("$label ${entry.symbol}\n") ?? ()
+    }
+    let test_body=dir.bodies.get_cloned(testcase) ?? fail sp_bad("case lost native source")
+    let matches=0u64
+    for edge in project.request.source.edges {
+        if edge.symbol==test_body.symbol {
+            let .Body(slot)=edge.target else {fail sp_bad("selected case was imported, not direct")}
+            if slot.to_u64()>=project.objects.len() || project.objects[slot.to_u64()].symbols[0].name!=test_body.symbol {fail sp_bad("canonical provider veneer bypasses selected case body")}
+            std.os.print("case-zero $dispatch_sym -> ${edge.symbol} -> direct slot $slot\n") ?? ()
+            matches+=1u64
+        }
+    }
+    if matches!=1u64 {fail sp_bad("selected direct case has no unique provider veneer")}
+    sp_write(base,"directory.pack",blood_core.packed(dir))?
+    sp_write(base,"objects.pack",blood_core.packed(project.objects))?
+    let req=move project.request
+    sp_write(base,"runtime.pack",blood_core.packed(req.source.rt))?
+    sp_write(base,"edges.pack",blood_core.packed(req.source.edges))?
+    sp_write(base,"helpers.pack",blood_core.packed(req.source.helpers))?
+    sp_write(base,"dependencies.pack",req.source.dependencies.clone())?
+    sp_write(base,"link-args.pack",blood_core.packed(req.source.link_args))?
+    // Original, unedited RtInput service module from runtime_plan; an optional CPU-only Test
+    // control can consume it without racing ephemeral Clang input files. Not a placeholder.
+    let runtime_ir=try { compiler.dev_program_rt_ir(req.source.rt)? } catch {compiler.BodyGap {reason}=>fail sp_bad(reason)}
+    std.sys.Fs.write("$base/test-runtime.ll",std.bytes.of_str(runtime_ir)) ?? fail sp_bad("save genuine Test runtime service")
+    let prov=blood.dev_arm64.provision(req.cache,move req.source,req.clang,req.toolchain,req.workers,req.native_pin)?
+    let pin=dev_intel_pin(prov.dir,req.clang) ?? fail sp_bad("cannot identify real provider / compiler tool")
+    sp_write(base,"provider.pin",blood_core.packed(pin))?
+    sp_write(base,"provider.exports",blood_core.packed(prov.exports))?
+    let ptxt=std.bytes.of_str(prov.dir)
+    std.sys.Fs.write_atomic("$base/provider.path",ptxt.view_of()) ?? fail sp_bad("provider path")
+    let image=blood.dev_arm64.publish_intel_objects(project.objects,prov,"$base/test.macho")?
+    if image.size()<4096u64 || image.path()!="$base/test.macho" {fail sp_bad("empty or unpublished app")}
+    std.os.print("actual source Test: ${link.units.len()} units; ${project.objects.len()} direct; ${prov.exports.len()} provider exports; ${image.size()} signed-image bytes\n") ?? ()
+}
+pub fn starter_publish_full_test()->u8 {
+    provide { std.sys.Host,std.os.Libc } {
+        let base=std.sys.Env.var("BLOOD_STARTER_OUT") ?? return 2u8
+        let store=std.sys.Env.var("BLOOD_STARTER_STORE") ?? return 2u8
+        let key=std.sys.Env.var("BLOOD_STARTER_KEY") ?? return 2u8
+        let cc=std.sys.Env.var("BLOOD_STARTER_CC") ?? return 2u8
+        try { sp_publish_test(base,store,key,cc)?; 0u8 } catch {
+            StarterPublishFault { why } => { std.os.eprint("actual-source publish refused: $why\n") ?? (); 1u8 }
+            blood.dev.Fallback { reason } => {std.os.eprint("source projection declined: $reason\n") ?? (); 1u8}
+            blood.dev.BackendFault.InvalidIr(reason) => {std.os.eprint("invalid provider: $reason\n") ?? (); 1u8}
+            blood.dev.BackendFault.Io(reason) => {std.os.eprint("provider io: $reason\n") ?? (); 1u8}
+            blood.dev.BackendFault.Unsupported(reason) => {std.os.eprint("provider unsupported: $reason\n") ?? (); 1u8}
+            blood.dev.BackendFault.LayoutOverflow(reason) => {std.os.eprint("provider geometry: $reason\n") ?? (); 1u8}
+            EmitFault.BodyGap { item,reason } => {std.os.eprint("$item: $reason\n") ?? (); 1u8}
+            _ => {std.os.eprint("source-publish compiler error\n") ?? (); 1u8}
+        }
+    }
+}
