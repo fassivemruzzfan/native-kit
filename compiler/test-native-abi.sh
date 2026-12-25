@@ -11,9 +11,10 @@ case "${1:-}" in
         { echo 'Rosetta does not count as a native Intel run' >&2; exit 2; }
       os=$(sw_vers -productVersion)
       [[ ${os%%.*} -ge 14 ]] || { echo 'macOS 14+ required' >&2; exit 2; }
-      target=macos-x64; cc=$(xcrun --find clang); symbol_prefix=_
+      target=macos-x64; cc=$(xcrun --sdk macosx --find clang); symbol_prefix=_
+      sdk=$(xcrun --sdk macosx --show-sdk-path)
       export MACOSX_DEPLOYMENT_TARGET=14.0
-      flags=(-arch x86_64 -mmacosx-version-min=14.0); libs=();;
+      flags=(-isysroot "$sdk" -arch x86_64 -mmacosx-version-min=14.0); libs=();;
   --linux-smoke) [[ $# -eq 1 && $(uname -sm) == 'Linux x86_64' ]] ||
         { echo '--linux-smoke requires Linux x86_64' >&2; exit 2; }
       echo 'Linux-only harness smoke; NOT a Darwin acceptance run.'

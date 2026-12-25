@@ -13,8 +13,8 @@ import tempfile
 from integration import site
 
 
-def run(directory, *args, **kwargs):
-    return subprocess.check_output(args, cwd=directory, timeout=180, text=True, **kwargs)
+def run(directory, *args, timeout=180, **kwargs):
+    return subprocess.check_output(args, cwd=directory, timeout=timeout, text=True, **kwargs)
 
 
 def png_size(data):
@@ -119,8 +119,9 @@ def main():
         assert run(package, 'node', 'examples/session.mts').strip() == 'one, two'
         assert all(item['_meta']['version'] == 2 for item in catalog)
         print('Extracted CLI, C, Python, Rust, Node, TypeScript and MCP passed', flush=True)
+        # A cold Swift release build can take several minutes on Intel Sonoma.
         desktop = run(package, 'swift', 'run', '--package-path', 'examples/Desktop',
-                      '-c', 'release', 'Desktop', '--check')
+                      '-c', 'release', 'Desktop', '--check', timeout=600 if intel else 180)
         assert 'Desktop embedding passed' in desktop
         if intel:
             out = run(package, 'swift', 'build', '--package-path', 'examples/Desktop',
