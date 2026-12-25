@@ -31,6 +31,29 @@ reject() {
 # With the gate off the former 0010 refusal must still apply.
 reject "$tmp/absent"; test ! -e absent
 jq -e '.message|contains("Intel macOS")' rejected >/dev/null
+# Verify the hidden 40-byte fallible main result, not just its success discriminant.
+# Use a separate explicitly LLVM-built, physically native copy of the *same* scaffold
+# as the observable oracle. Neither the live executable nor its K2 receipts are touched.
+(
+    unset BLOOD_DEV_STATS B2_DEV_STATS
+    export BLOOD_DEV_BACKEND=llvm BLOOD_DEV_STRICT=0 BLOOD_EXPERIMENTAL_MACX64_DIRECT=0
+    "$BLOOD_COMPILER" --db "$tmp/llvm-abi-db" --json build --dev --opt 0 demo.main -o "$tmp/llvm-abi" >"$tmp/llvm-abi.json"
+    jq -e '.ok==true and .route=="query-v2"' "$tmp/llvm-abi.json" >/dev/null
+    [[ $(/usr/bin/lipo -archs "$tmp/llvm-abi") == x86_64 ]]
+    printf 'hello from demo\n' >"$tmp/llvm-abi.expected"
+    "$tmp/llvm-abi" >"$tmp/llvm-abi.actual"; cmp "$tmp/llvm-abi.expected" "$tmp/llvm-abi.actual"
+)
+# A live O_RDONLY fd is much stronger than a closed fd, which dyld or libc could reuse.
+# Writing it must produce the real std.sys.IoError; a signal or fake failing exit is not enough.
+check_stdio_failure() {
+    local exe=$1 log=$2 rc=0
+    "$exe" 1< /dev/null 2>"$log" || rc=$?
+    [[ $rc == 1 ]] && grep -Fq 'blood failure:' "$log" && grep -Fq '<stdout>' "$log" || {
+        printf 'expected typed read-only stdout failure, got status %s from %s\n' "$rc" "$exe" >&2
+        cat "$log" >&2; return 1
+    }
+}
+check_stdio_failure "$tmp/llvm-abi" "$tmp/llvm-abi.failure"
 export BLOOD_EXPERIMENTAL_MACX64_DIRECT=1 BLOOD_DEV_STATS="$tmp/stats"
 run_mode() {
     local mode=$1 expected=$2
@@ -54,6 +77,8 @@ run_mode() {
     printf 'native host=%s app-slots=%s\n' "$version" "$(cat "$mode.app-slots.json")"
     printf 'hello from %s\n' "$expected" >expected
     ./live >actual; cmp expected actual
+    check_stdio_failure "$tmp/live" "$tmp/$mode.failure"
+    cmp "$tmp/llvm-abi.failure" "$tmp/$mode.failure"
     cat stats
 }
 run_mode cold demo

@@ -36,7 +36,9 @@ seals std, creates the release tarball and installs its exact bytes in a fresh
 prefix. It uses that installation for the C ABI and relocated-IR probes, the
 entire `make verify` SDK suite, exported SDK ZIP clients, direct-build cold/warm/
 patch/last-good and cache controls, selected tests, and the pinned upstream core
-compiler/ownership test selections. The final Mach-O inventory is not a claim
+compiler/ownership test selections. The compiler corpus loads the test-bearing upstream source once, then runs each suite on that exact frozen head. The current independent parser roster requires **2,544 direct declarations**: query 875, store 166, ARM/Intel Darwin backend 82, x64 backend 129, ownership 1,188, query-v2 driver 99, std core 4 and the upstream std service-wiring regression 1. Focused runs are split at file boundaries (up to 160 direct tests); only the upstream ownership run requests all reaching callers. Every required name and complete uncached observation is checked. Optional transitive foreign-OS exclusions are reported by the compiler. These are declarations whose bodies ran, not proof that OS/architecture-guarded assertions for a different platform ran on Intel.
+
+The final Mach-O inventory is not a claim
 that every future API or every platform-specific upstream test was exercised.
 
 The selected test gate requires both count-checked raw child rows and matching
@@ -80,6 +82,7 @@ For fast source-level regression checks on any OS:
 
 ```sh
 python3 -B compiler/test_intel_acceptance.py -v
+python3 -B compiler/test_sonoma_corpus.py -v
 ```
 
 For isolated native selected-test debugging with a matching installed compiler:
@@ -91,3 +94,10 @@ python3 -B compiler/qualify_selected_intel.py --blood /absolute/install/blood \
 
 Only this last, **subset** command has `--other-intel-smoke`; it cannot create a
 full 14.8.2 report. Toolchain preflights and unit tests are not release evidence.
+
+When a compiler patch intentionally changes a covered test, regenerate the reviewed
+`compiler/sonoma-corpus.json` from the complete patched source with the independent
+`blood-source-scan` built by `compiler/host-projection/build-scanner.sh`:
+`python3 -B compiler/generate_sonoma_corpus.py /path/to/patched-blood /path/to/blood-source-scan`.
+Compare the generated roster with the old one; **do not** generate expectations from
+the compiler being qualified. Neither the scanner nor its build dependencies are required on the Sonoma Mac.

@@ -11,7 +11,8 @@ import shutil
 import subprocess
 import sys
 
-from intel_acceptance import GateError, TARGET, read_host, require
+from intel_acceptance import GateError, read_host, require
+from sonoma_corpus import compiler_suite_result, corpus_plan, qualify_load
 
 
 def sha256(path):
@@ -24,16 +25,6 @@ def sha256(path):
 
 def now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def compiler_suite_result(doc):
-    ints = ["picked", "executed", "passed", "failed", "refused", "cached", "skipped"]
-    require(all(type(doc.get(k)) is int for k in ints), "incomplete compiler test counts")
-    require(doc.get("ok") is True and doc.get("route") == "query-v2" and doc.get("target") == TARGET
-            and doc.get("exit_code") == 0 and doc["passed"] == doc["executed"] == doc["picked"] > 0
-            and doc["failed"] == doc["refused"] == doc["cached"] == 0,
-            "upstream core suite had failures/refusals/cache hits or executed no tests")
-    return {k: doc[k] for k in ints}
 
 
 def qualify(transfer, out, host):
@@ -84,7 +75,7 @@ def qualify(transfer, out, host):
     stage("pin-fork-commit", ["git", "-C", kit, "checkout", "--detach", rev])
     here = kit/"compiler"
     # The orchestrator itself must be the committed one, not a modified wrapper claiming HEAD.
-    for script in ("qualify_sonoma_1482.py", "qualify_selected_intel.py", "intel_acceptance.py"):
+    for script in ("qualify_sonoma_1482.py", "qualify_selected_intel.py", "intel_acceptance.py", "sonoma_corpus.py", "sonoma-corpus.json"):
         require((here/script).read_bytes() == (repo/"compiler"/script).read_bytes(), f"uncommitted gate: {script}")
     stage("preflight-xcode", ["/usr/bin/xcrun", "clang", "--version"])
     stage("preflight-sdk", ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"])
@@ -145,23 +136,25 @@ def qualify(transfer, out, host):
     stage("selected-role-provider-replacement", [sys.executable, "-B", here/"tests/dev-selected-intel-driver/test.py", build/"source", blood])
     stage("selected-test-parity", [sys.executable, "-B", here/"qualify_selected_intel.py",
                                    "--blood", blood, "--evidence", out/"selected-tests"])
-    # Mirror the pinned upstream compiler CI's core and ownership gates. Native SDK application
-    # tests above are not a substitute for testing the packaged compiler against its own source.
-    src = build/"source"
-    files = set()
-    for subtree in ("compiler/query", "compiler/store_v2", "compiler/dev_arm64", "compiler/dev_x64", "compiler/own"):
-        found = [p.relative_to(src).as_posix() for p in (src/subtree).rglob("*.blood") if
-                 p.name.endswith(("_tests.blood", "_test.blood", "_spec.blood")) or p.name == "tests.blood"
-                 or "tests" in p.relative_to(src/subtree).parts[:-1]]
-        require(found, f"upstream compiler corpus missing: {subtree}")
-        files.update(found)
-    files.update(("compiler/drive/query_v2_tests.blood", "compiler/own/strict_tests.blood", "std/core_tests.blood"))
-    require(all((src/p).is_file() for p in files), "upstream compiler focus split no longer matches this pin")
-    (logs/"upstream-core-files.txt").write_text("\n".join(sorted(files)) + "\n")
-    core = stage("upstream-compiler-core-and-ownership",
-                 [blood, "--db", out/"upstream-core-db", "--json", "test", "--all-reaching", *sorted(files)],
-                 cwd=src, extra={"BLOOD_TEST_TIMEOUT_MS": "120000"}, json_out=True)
-    counts = compiler_suite_result(core)
+    # Install/SDK clients above exercise the packaged std-store. For the compiler's *own*
+    # core tests the test-bearing std source is required (ordinary sealed std omits leaf tests).
+    # Load once, run frozen on that same head, and keep fresh verdicts for every invocation.
+    src = build/"source"; db = out/"upstream-core-db"
+    corpus = here/"sonoma-corpus.json"
+    specs = corpus_plan(src, json.loads(corpus.read_text()))
+    source_env = {"BLOOD_STD_STORE": "0", "BLOOD_TEST_TIMEOUT_MS": "120000", "BLOOD_NO_VERDICT_CACHE": "1"}
+    base = [blood, "--db", db, "--json"]
+    loaded = stage("upstream-core-source-load", [*base, "load", "."], cwd=src, extra=source_env, json_out=True)
+    fence = qualify_load(loaded)
+    suites = {}; compiler_identity = None
+    for label, spec, flags in specs:
+        doc = stage("upstream-"+label, [*base, "--frozen", "test", *flags, *spec["files"]],
+                    cwd=src, extra=source_env, json_out=True)
+        suites[label] = compiler_suite_result(doc, spec, fence, reaching="--all-reaching" in flags)
+        if compiler_identity is None: compiler_identity = suites[label]["compiler_hash"]
+        require(suites[label]["compiler_hash"] == compiler_identity, "upstream compiler identity changed between suites")
+    counts = {k: sum(s[k] for s in suites.values()) for k in ('direct','executed','executed_cases','transitive','skipped')}
+    counts.update(suites=suites, source_head=fence[0], manifest_sha256=sha256(corpus))
     # Bind the final report to its exact host, fork+patch source, input, binaries, outputs and logs.
     # It is an execution log, not a signed third-party attestation; earlier stages never write it.
     require(read_host() == host, "host identity changed during qualification")

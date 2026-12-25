@@ -10,7 +10,6 @@ import unittest
 
 from intel_acceptance import (BUILD, GateError, TARGET, choice, direct_rows, exact_host,
                              no_execution, no_rows, read_text, runner_rows)
-from qualify_sonoma_1482 import compiler_suite_result
 
 
 HERE = Path(__file__).resolve().parent
@@ -165,14 +164,6 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual((old.returncode, old.stdout), (0,b"reached"))
         with self.assertRaises(GateError):
             direct_rows(row() + row("exec"), metrics(), "jit", NAME)
-
-    def test_final_upstream_corpus_requires_real_work(self):
-        r = native_report()
-        self.assertEqual(compiler_suite_result(r)["passed"], 1)
-        for update in (dict(cached=1), dict(executed=0, passed=0, picked=0),
-                       dict(refused=1), dict(failed=1), dict(target="aarch64-apple-darwin")):
-            with self.subTest(update=update), self.assertRaises(GateError):
-                compiler_suite_result(dict(r, **update))
 
     @unittest.skipIf(platform.system()=="Darwin", "Linux wrong-host control")
     def test_linux_cli_never_opens_inputs_or_issues_receipt(self):

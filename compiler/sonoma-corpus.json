@@ -1,0 +1,264 @@
+{
+  "format": "native-kit-compiler-corpus-v1",
+  "scopes": {
+    "arm": [
+      {
+        "direct_sha256": "56c0c0e9d0a5af37b0564cc461d2812daf3af226bdc1b73686dd2edbf67b6bbb",
+        "files": [
+          "compiler/dev_arm64/codesig_tests.blood",
+          "compiler/dev_arm64/fault_tests.blood",
+          "compiler/dev_arm64/intel_code_tests.blood",
+          "compiler/dev_arm64/intel_dyld_tests.blood",
+          "compiler/dev_arm64/intel_image_tests.blood",
+          "compiler/dev_arm64/macho_tests.blood",
+          "compiler/dev_arm64/provision_tests.blood",
+          "compiler/dev_arm64/runtime_tests.blood",
+          "compiler/dev_arm64/verify_tests.blood",
+          "compiler/dev_arm64/worker_tests.blood"
+        ],
+        "tests": 82
+      }
+    ],
+    "drive": [
+      {
+        "direct_sha256": "1d7e54296ee846197c5e11d73041db2f9151f9b0103955d57564ef498f834bf0",
+        "files": [
+          "compiler/drive/query_v2_tests.blood"
+        ],
+        "tests": 99
+      }
+    ],
+    "ownership": [
+      {
+        "direct_sha256": "a77a7979f6cf3c7f885fb2328ece3fe2a8cd0d484e8a7f9ae2cb44a967ae8deb",
+        "files": [
+          "compiler/own/arena_lift_tests.blood",
+          "compiler/own/arena_service_tests.blood",
+          "compiler/own/arena_soundness_tests.blood",
+          "compiler/own/atomic_addr_mut_tests.blood",
+          "compiler/own/buf_window_tests.blood",
+          "compiler/own/bvr_refusal_tests.blood",
+          "compiler/own/callback_after_if_is_tests.blood",
+          "compiler/own/cell_parity_tests.blood",
+          "compiler/own/check_helpers_tests.blood",
+          "compiler/own/cleanup_tests.blood",
+          "compiler/own/closure_remap_tests.blood",
+          "compiler/own/count_holes_shadow_tests.blood",
+          "compiler/own/crossing_tests.blood",
+          "compiler/own/drain_tests.blood",
+          "compiler/own/element_ownership_tests.blood",
+          "compiler/own/flow_depth_tests.blood",
+          "compiler/own/flow_folds_open_tests.blood",
+          "compiler/own/flow_origin_cow_tests.blood",
+          "compiler/own/flow_refill_tests.blood",
+          "compiler/own/flow_tests.blood",
+          "compiler/own/for_mut_tests.blood",
+          "compiler/own/foreign_noalias_tests.blood",
+          "compiler/own/from_elision_tests.blood",
+          "compiler/own/guards_tests.blood",
+          "compiler/own/held_tests.blood",
+          "compiler/own/linear_service_join_tests.blood",
+          "compiler/own/linear_trap_tests.blood",
+          "compiler/own/live_sig_p1_tests.blood",
+          "compiler/own/live_tests.blood",
+          "compiler/own/loop_source_tests.blood",
+          "compiler/own/loops_linear_tests.blood",
+          "compiler/own/match_move_enum_tests.blood",
+          "compiler/own/mixed_storage_tests.blood",
+          "compiler/own/mode_tests.blood",
+          "compiler/own/mut_slice_tests.blood",
+          "compiler/own/own_fuzz_tests.blood",
+          "compiler/own/p0_147_ro_slice_tests.blood",
+          "compiler/own/param_storage_escape_tests.blood",
+          "compiler/own/pat_view_bind_tests.blood",
+          "compiler/own/place_overlap_tests.blood",
+          "compiler/own/plan/copies_tests.blood",
+          "compiler/own/plan/s2_prune_tests.blood",
+          "compiler/own/plan_diag_tests.blood",
+          "compiler/own/plan_hole_tests.blood",
+          "compiler/own/plan_tests.blood",
+          "compiler/own/plan_verify_field_loans_tests.blood",
+          "compiler/own/plan_verify_gate_tests.blood",
+          "compiler/own/plan_verify_inout_loans_tests.blood",
+          "compiler/own/plan_verify_wave0_tests.blood",
+          "compiler/own/probes_tests.blood",
+          "compiler/own/s2_analysis_bounds_tests.blood",
+          "compiler/own/scope_escape_tests.blood",
+          "compiler/own/sig_crossing_tests.blood",
+          "compiler/own/sig_widen_tests.blood",
+          "compiler/own/split_at_mut_tests.blood",
+          "compiler/own/strict_tests.blood",
+          "compiler/own/thread_crossing_tests.blood",
+          "compiler/own/types_p1_tests.blood",
+          "compiler/own/types_tests.blood",
+          "compiler/own/value_parity_tests.blood",
+          "compiler/own/view_paths_tests.blood"
+        ],
+        "tests": 1188
+      }
+    ],
+    "query": [
+      {
+        "direct_sha256": "75589990511c74c5b53363b94d03622977348ad8494cece871252ef39c3bcc92",
+        "files": [
+          "compiler/query/cache/borrow_digest_tests.blood",
+          "compiler/query/cache/facts_tests.blood",
+          "compiler/query/cache/log_tests.blood",
+          "compiler/query/cache/memo_shrink_tests.blood",
+          "compiler/query/cache/pack_io_lru_tests.blood",
+          "compiler/query/cache/resident_tests.blood",
+          "compiler/query/cache/splice_tests.blood",
+          "compiler/query/cache/std_proofs_tests.blood",
+          "compiler/query/cache/verdict_tests.blood",
+          "compiler/query/close/c_symbol_tests.blood"
+        ],
+        "tests": 148
+      },
+      {
+        "direct_sha256": "23360de3f0b29e3fcfc74f36e63458edf4cea46ec8283d29f9f038ca43d4fdac",
+        "files": [
+          "compiler/query/close/cohort_link_tests.blood",
+          "compiler/query/close/csym_reach_tests.blood",
+          "compiler/query/close/delta_tests.blood",
+          "compiler/query/close/graph_tests.blood",
+          "compiler/query/close/test_schema_tests.blood",
+          "compiler/query/close_error_names_tests.blood",
+          "compiler/query/close_finish_tests.blood",
+          "compiler/query/fixture_tests.blood"
+        ],
+        "tests": 99
+      },
+      {
+        "direct_sha256": "73f36717f315aedb34afe7a545a7dbc6ec5ead15df7045d7dfca74413de79426",
+        "files": [
+          "compiler/query/frontier_tests.blood",
+          "compiler/query/intern_lazy_tests.blood",
+          "compiler/query/proof_scratch_tests.blood",
+          "compiler/query/quote_helpers_tests.blood",
+          "compiler/query/reach/reach_tests.blood",
+          "compiler/query/scc_ring_tests.blood",
+          "compiler/query/session/borrowed_tests.blood",
+          "compiler/query/session/check_build_parity_tests.blood",
+          "compiler/query/session/const_check_tests.blood"
+        ],
+        "tests": 157
+      },
+      {
+        "direct_sha256": "d8df064397aef0f74b16784817b7bc84c2f6ef46081bf7ae59a6a8b124fdd84a",
+        "files": [
+          "compiler/query/session/cutoff_tests.blood",
+          "compiler/query/session/privacy_seal_tests.blood",
+          "compiler/query/session/proof_reads_tests.blood",
+          "compiler/query/session/release_tests.blood",
+          "compiler/query/stage/body_tests.blood",
+          "compiler/query/stage/derive_items_tests.blood",
+          "compiler/query/stage/deriver_stub_tests.blood"
+        ],
+        "tests": 144
+      },
+      {
+        "direct_sha256": "316d097c914e950e54cc213b6db0dc615d12f6138bf524d89e410781ab654d84",
+        "files": [
+          "compiler/query/stage/entry_needs_tests.blood",
+          "compiler/query/stage/expand_tests.blood",
+          "compiler/query/stage/expand_variant_tests.blood",
+          "compiler/query/stage/export_sig_tests.blood",
+          "compiler/query/stage/host_reach_tests.blood",
+          "compiler/query/stage/host_triple_tests.blood",
+          "compiler/query/stage/method_history_tests.blood",
+          "compiler/query/stage/nominal_tests.blood",
+          "compiler/query/stage/shared_tests.blood"
+        ],
+        "tests": 119
+      },
+      {
+        "direct_sha256": "f23f480435fd318470d82f80bd1055d1f95fa349255c477232a6f8692b6a9218",
+        "files": [
+          "compiler/query/stage/spine_tests.blood",
+          "compiler/query/stage/thread_wire_tests.blood",
+          "compiler/query/stage_inst_asserts_tests.blood",
+          "compiler/query/stage_inst_tests.blood",
+          "compiler/query/stage_unit_tests.blood",
+          "compiler/query/wave/ebr_mt_tests.blood",
+          "compiler/query/wave/engine_commit_tests.blood",
+          "compiler/query/wave/graph_tests.blood",
+          "compiler/query/wave/lazy_facet_tests.blood",
+          "compiler/query/wave/link_replay_tests.blood",
+          "compiler/query/wave/readonly_tests.blood"
+        ],
+        "tests": 160
+      },
+      {
+        "direct_sha256": "5b33f54a31d2d4bddcba7c994dcb380ec690e371ea086df8c695ae1dde1d0d0d",
+        "files": [
+          "compiler/query/wave/sig_decode_cache_tests.blood",
+          "compiler/query/wave/work_budget_tests.blood",
+          "compiler/query/wire_variant_lock_tests.blood"
+        ],
+        "tests": 48
+      }
+    ],
+    "std": [
+      {
+        "direct_sha256": "d35a5738dbea59efe796ab40653ae1f001ed3e0744fdafc00a3ff255ee4efe97",
+        "files": [
+          "std/core_tests.blood"
+        ],
+        "tests": 4
+      }
+    ],
+    "store": [
+      {
+        "direct_sha256": "163ceb66905ef648512ec33256b2f5ebf92a327829a484778cdfc457ae01fe56",
+        "files": [
+          "compiler/store_v2/admit_tests.blood",
+          "compiler/store_v2/backing_tests.blood",
+          "compiler/store_v2/cold_build_tests.blood",
+          "compiler/store_v2/compact_tests.blood",
+          "compiler/store_v2/disk_tests.blood",
+          "compiler/store_v2/forest_tests.blood",
+          "compiler/store_v2/open_session_lock_tests.blood",
+          "compiler/store_v2/radix_lookup_tests.blood",
+          "compiler/store_v2/soundness_tests.blood",
+          "compiler/store_v2/staged_tests.blood",
+          "compiler/store_v2/std_genesis_tests.blood",
+          "compiler/store_v2/store_tests.blood"
+        ],
+        "tests": 160
+      },
+      {
+        "direct_sha256": "aed7d6746df389dc142629dcd35ff7380998754893a0805a4ae2a87e237a355a",
+        "files": [
+          "compiler/store_v2/wal_tests.blood"
+        ],
+        "tests": 6
+      }
+    ],
+    "wiring": [
+      {
+        "direct_sha256": "d803af6c24eecb00928883d0431b1c9bda7e179e623f91646dcbd3fb77a6ba7a",
+        "files": [
+          "compiler/drive/skill_drift_tests.blood"
+        ],
+        "tests": 1
+      }
+    ],
+    "x64": [
+      {
+        "direct_sha256": "c47e7ca81c512dfb0af74c52b37cfd96935e393588b64877ebc3448fc0f3215e",
+        "files": [
+          "compiler/dev_x64/abi_tests.blood",
+          "compiler/dev_x64/arena_tests.blood",
+          "compiler/dev_x64/atomic_tests.blood",
+          "compiler/dev_x64/channel_tests.blood",
+          "compiler/dev_x64/elf_dyn_tests.blood",
+          "compiler/dev_x64/elf_tests.blood",
+          "compiler/dev_x64/image_tests.blood",
+          "compiler/dev_x64/run_tests.blood",
+          "compiler/dev_x64/trap_tests.blood"
+        ],
+        "tests": 129
+      }
+    ]
+  }
+}

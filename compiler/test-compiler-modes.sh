@@ -22,6 +22,29 @@ trap 'chmod -R u+rwX "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/app/src" "$tmp/raw" "$tmp/home"
 export HOME="$tmp/home" BLOOD_JOBS=1 BLOOD_THREADS=1
 unset BLOOD_STD_STORE B2_STD_STORE BLOOD_DB B2_DB LLVM_PROFILE_FILE BLOOD_PGO_USE BLOOD_PGO_GENERATE
+# Observe the installed compiler's real driver argv on Intel. A forwarded
+# SDKROOT alone cannot mask a missing explicit sysroot in a cold release link.
+if [[ $(uname -s) == Darwin ]]; then
+  mkdir -p "$tmp/observed" "$tmp/tool"
+  export NK_REAL_CLANG=$(xcrun --sdk macosx --find clang)
+  sdk=$(xcrun --sdk macosx --show-sdk-path)
+  [[ $sdk = /* && -r "$sdk/usr/lib/libSystem.tbd" && -x "$NK_REAL_CLANG" ]]
+  ln -s "$sdk" "$tmp/Selected macOS SDK"
+  export SDKROOT="$tmp/Selected macOS SDK" NK_CC_LOG="$tmp/observed"
+  export BLOOD_CC="$tmp/tool/clang" BLOOD_RELEASE_CC=clang
+  cat > "$BLOOD_CC" <<'PY_CC'
+#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "-o" in args:
+    (Path(os.environ["NK_CC_LOG"]) / str(os.getpid())).write_text(json.dumps(args))
+os.environ.pop("SDKROOT", None)
+p = os.environ["NK_REAL_CLANG"]
+os.execv(p, [p, *args])
+PY_CC
+  chmod +x "$BLOOD_CC"
+fi
 cd "$tmp/app"
 printf '%s\n' 'Package { name: "app", src: "src", entry: "app.main", batches: [Batch { name: "app", include: ["src/"] }] }' > package.blood
 printf '%s\n' 'namespace app;' 'pub fn main() -> u8 { 37 }' > src/main.blood
@@ -51,6 +74,20 @@ awk -F': ' '/^Total functions:/ {f=$2+0} /^Maximum function count:/ {m=$2+0} END
 build --pgo "use=$tmp/learned.profdata" -o "$tmp/release"
 expected_exit 37 env LLVM_PROFILE_FILE="$tmp/unexpected.profraw" "$tmp/release"
 [[ ! -e "$tmp/unexpected.profraw" ]]
+if [[ $(uname -s) == Darwin ]]; then
+  python3 - "$SDKROOT" "$NK_CC_LOG" <<'PY_ARGV'
+import json, sys
+from pathlib import Path
+expected = "-isysroot" + str(Path(sys.argv[1]).resolve(strict=True))
+all_args = [json.loads(p.read_text()) for p in Path(sys.argv[2]).iterdir()]
+for phase, switch in (("generate", "-fprofile-generate"), ("use", "-fprofile-use")):
+    for compile_phase in (False, True):
+        matches = [args for args in all_args if ("-c" in args) == compile_phase
+                   and "-###" not in args and any(x == switch or x.startswith(switch+"=") for x in args)]
+        if not matches or any(expected not in args for args in matches):
+            raise SystemExit(f"missing selected SDK in real {phase} {'compile' if compile_phase else 'link'} argv")
+PY_ARGV
+fi
 # The regenerated binary must carry no profiling runtime or counter sections.
 nm "$tmp/release" > "$tmp/symbols"
 if [[ $(uname -s) == Darwin ]]; then
