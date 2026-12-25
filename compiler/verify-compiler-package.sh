@@ -13,8 +13,13 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/native-kit-roundtrip.XXXXXXXX")
 trap 'chmod -R u+rwX "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT
 mkdir "$tmp/home" "$tmp/empty"
 st="$tmp/unpack"
-python3 "$here/install-intel.py" "$arc" "$st"
-if python3 "$here/install-intel.py" "$arc" "$st" >"$tmp/reinstall.log" 2>&1; then
+# A checkout-only installer could pass even when users receive no installer,
+# or a different one. Both hosted and exact-host releases ship this sibling.
+installer="$(dirname "$arc")/install-intel.py"
+[[ -f "$installer" && ! -L "$installer" ]] && cmp -s "$installer" "$here/install-intel.py" ||
+    { echo 'release installer is missing or differs from the qualified source' >&2; exit 1; }
+python3 -I -B "$installer" "$arc" "$st"
+if python3 -I -B "$installer" "$arc" "$st" >"$tmp/reinstall.log" 2>&1; then
     echo 'installer replaced an existing destination' >&2; exit 1
 fi
 grep -F 'destination must not exist' "$tmp/reinstall.log" >/dev/null
