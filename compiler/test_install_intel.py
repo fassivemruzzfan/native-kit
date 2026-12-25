@@ -92,6 +92,22 @@ class LocalInstallerTests(unittest.TestCase):
         self.assertEqual((dest / "share/skill/SKILL.md").stat().st_mtime_ns, 100123456789)
         self.assertEqual((dest / "blood").stat().st_mode & 0o777, 0o755)
 
+    def test_packaged_proof_requires_the_completed_probe_without_refusals(self):
+        result = dict(ok=True, route="query-v2", stage="check", packages=["probe"])
+        pref = "proofs prefix=92375 std_ns=100862719 replayed=0\n"
+        query = "query files=1 records=18831 roots=1 completed=1 failed_roots=0 checks=1 refused=0 blocked=0\n"
+        inst.verify_std_query(result, pref + query)
+        for report in (pref, pref + query.replace("completed=1", "completed=0"),
+                       pref + query.replace("completed=1", "not_completed=1"),
+                       pref + query.replace("refused=0", "refused=1"),
+                       pref + query.replace("blocked=0", "blocked=1"),
+                       pref + "certify std=fixture\n" + query):
+            with self.subTest(report=report), self.assertRaises(inst.InstallError):
+                inst.verify_std_query(result, report)
+        for key, value in (("packages", ["other"]), ("stage", "load")):
+            with self.subTest(key=key), self.assertRaises(inst.InstallError):
+                inst.verify_std_query(dict(result, **{key: value}), pref + query)
+
     def test_duplicate_entries_and_parent_case_aliases_refused(self):
         for i, names in enumerate([[("share/skill/A", b"one"), ("share/skill/A", b"two")],
                                    [("share/Skill/A", b"one"), ("share/skill/B", b"two")],

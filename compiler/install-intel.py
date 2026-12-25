@@ -210,12 +210,19 @@ def verify_payload(st, version, probe):
     (app / "main.blood").write_text('namespace probe;\nfn size(text: str) -> u64 { text.len() }\n')
     env["BLOOD_QUERY_PROFILE"] = "1"
     text, profile = command([blood, "--db", str(probe / "db"), "--json", "check"], env, app, True)
-    result = json.loads(text)
-    # Same sealed-store receipt checked by upstream tools/check-packaged-std.sh.
-    if (result.get("ok") is not True or result.get("route") != "query-v2"
+    verify_std_query(json.loads(text), profile)
+
+
+def verify_std_query(result, profile):
+    # A prefix hit alone is not a completed check of the freshly created app.
+    # Use the proof and clean-query witnesses from upstream check-packaged-std.sh.
+    if (not isinstance(result, dict) or result.get("ok") is not True or result.get("route") != "query-v2"
+            or result.get("stage") != "check" or result.get("packages") != ["probe"]
             or not re.search(r"^proofs prefix=[1-9][0-9]* ", profile, re.M)
-            or re.search(r"^certify std=", profile, re.M)):
-        raise InstallError("compiler did not reuse the packaged standard-library proof")
+            or re.search(r"^certify std=", profile, re.M)
+            or not re.search(r"^query files=[1-9][0-9]* (?:[^ \r\n]+ )*completed=[1-9][0-9]* "
+                             r"(?:[^ \r\n]+ )*refused=0 blocked=0$", profile, re.M)):
+        raise InstallError("compiler did not complete the probe using the packaged standard-library proof")
 
 
 def publish_exclusive(src, dest):

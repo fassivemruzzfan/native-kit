@@ -74,7 +74,11 @@ separately enabled and tested for public use.
 Only after **every** mandatory stage passes does the runner write
 `WORK/qualification.json` with host build, fork/patch identity, completed stages,
 upstream test counts, and hashes for the tested archives/logs/selected evidence.
-Archives are in `WORK/release/` and per-stage diagnostics in `WORK/logs/`.
+A completed `WORK/release/` is self-contained: it holds the compiler tarball,
+SDK ZIP and its checksum sidecar, the exact standalone `install-intel.py` tested
+by the gate, and `SHA256SUMS.txt`. From that folder, follow the
+[download/install steps](README-bootstrap.md#install-the-downloaded-compiler-on-an-intel-mac);
+no source checkout is needed. Per-stage diagnostics are in `WORK/logs/`.
 On failure the work and first failed stage are retained, but there is no final
 qualification report. Nothing is automatically uploaded. Full logs may contain
 local paths; inspect them before sharing.
