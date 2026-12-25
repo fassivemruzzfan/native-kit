@@ -96,6 +96,10 @@ def qualify(transfer, out, host):
     stage("sdk-toolchain-functional-probes", [sys.executable, "-B", here/"check_sonoma_toolchain.py",
                                              "--report", out/"toolchain-probes.json"])
     require((out/"toolchain-probes.json").is_file(), "functional toolchain probe receipt missing")
+    # Fail before the lengthy compiler bootstrap if there is no working logged-in
+    # Quartz/WebKit session, or a named profile cannot survive process restart.
+    stage("native-webkit-gui-profiles", [sys.executable, "-B", here/"check_webkit_runtime.py",
+                                         "--report", out/"webkit-runtime.json"])
     seed = transfer
     if transfer.name == "blood-x86_64-ir.tar.gz":
         stage("link-ir-on-sonoma", ["bash", here/"bootstrap.sh", "link-ir", transfer, out/"linked"])
@@ -182,6 +186,7 @@ def qualify(transfer, out, host):
                   upstream_core_counts=counts, input={"name": transfer.name, "sha256": sha256(transfer)},
                   artifacts={p.name: sha256(p) for p in (tar, release/sdk.name)}, stages=ledger,
                   selected_witness_sha256=inner, toolchain_probe_sha256=sha256(out/"toolchain-probes.json"),
+                  webkit_runtime_sha256=sha256(out/"webkit-runtime.json"),
                   direct_policy="BLOOD_EXPERIMENTAL_MACX64_DIRECT=1; explicit acceptance only")
     (release/"SHA256SUMS.txt").write_text("".join(f"{v}  {k}\n" for k,v in report["artifacts"].items()))
     # Incomplete/killed writes cannot leave a final success file.

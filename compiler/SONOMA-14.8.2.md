@@ -56,6 +56,26 @@ On failure the work and first failed stage are retained, but there is no final
 qualification report. Nothing is automatically uploaded. Full logs may contain
 local paths; inspect them before sharing.
 
+Before starting the expensive self-build, the qualifier now runs a separate,
+bounded WebKit check using the actual Objective-C bridge and window code. It
+requires the [current user's logged-in Quartz console session](https://developer.apple.com/documentation/coregraphics/cgsessioncopycurrentdictionary%28%29),
+loads only a generated loopback page in a transparent window, checks that this
+window does not take focus, decodes its red/blue PNG independently, and checks
+a committed IndexedDB marker after restarting the host. A second fresh named
+profile and an ephemeral one must not see it. The check deletes only its own
+random [WebKit named data stores](https://webkit.org/blog/14423/building-profiles-with-new-webkit-api/)
+and does not ask for screen-recording access, open another app's windows, or
+inspect login data. Run it separately on the target with:
+
+```sh
+python3 -B compiler/check_webkit_runtime.py --report webkit-runtime.json
+```
+
+The JSON records the OS build and actual WebKit framework version. This fast
+check is neither a Blood tool/CLI test nor the released SwiftUI embedding test;
+both remain mandatory in the full qualification. A different Intel macOS
+version requires an explicit `--other-intel-smoke` and never certifies 14.8.2.
+
 For fast source-level regression checks on any OS:
 
 ```sh
