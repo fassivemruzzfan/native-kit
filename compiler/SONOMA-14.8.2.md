@@ -9,9 +9,9 @@ records the same product/build. These are local OS identity checks, not hardware
 attestation. No self-hosted runner, persistent credentials, OS reinstall, release
 publication, or user data collection is required by the gate.
 
-## Current Devin branch: 38-patch compiler
+## Current Devin branch: 39-patch compiler
 
-For `devin/1798141856-intel-sonoma`, follow [the Devin transfer and exact-host procedure](DEVIN-14.8.2-TRANSFER.md). The [branch-only producer](https://github.com/fassivemruzzfan/native-kit/actions/runs/51814991683) builds the complete upstream compiler to Darwin IR at commit `19b03a34d480bfd78d245d14f05a76490e5277c0`. Its 38 ordered patches reconstruct Blood tree `6c769c8e5b8f81d2bc5af33158205bf2e889ad6b`. Give the receiver the reviewed, complete later Devin gate SHA with `--qualify-commit` when using qualification fixes. A selection is accepted only if all compiler/IR inputs match.
+For `devin/1798141856-intel-sonoma`, follow [the Devin transfer and exact-host procedure](DEVIN-14.8.2-TRANSFER.md). Use a successful full 39-patch export from the branch's [producer workflow](../.github/workflows/devin-sonoma-transfer.yml), not the older [38-patch run](https://github.com/fassivemruzzfan/native-kit/actions/runs/51814991683). The 39 ordered patches reconstruct Blood tree `aae8988ac86ef0889450a2837badcb0e1c622230`; the independently reconstructed source receipt SHA-256 is `3c7b32f68d0fc81a4f7618e071b49f9a1f7869e583669620edaa48fda024e3f0`. The new explicit optional Program route and its fallback are checked against the actual installed compiler. Give the receiver a reviewed later `--qualify-commit` only when all compiler/IR-producing inputs match. Old package, IR or native results cannot attest the new compiler.
 
 ## Historical main transfer: 32 patches, not the Devin port
 

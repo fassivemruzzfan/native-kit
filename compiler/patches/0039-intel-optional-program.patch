@@ -1,0 +1,67 @@
+diff --git a/compiler/emit/dev/intel_dispatch.blood b/compiler/emit/dev/intel_dispatch.blood
+index 7d14721..3db2835 100644
+--- a/compiler/emit/dev/intel_dispatch.blood
++++ b/compiler/emit/dev/intel_dispatch.blood
+@@ -1,2 +1,2 @@
+-/// K2's acceptance-only Intel Darwin selector. The ISA spelling `x64` does not
++/// K2's experimental Intel Darwin selector. The ISA spelling `x64` does not
+ /// choose an object format. The explicit switch, a native host and a qualified
+@@ -86,6 +86,12 @@ priv fn dev_macx64_request(purpose: blood.drive_core.EmitPurpose, target: str, o
+     if purpose is .Test { return opts.dev_backend is .Some(.MacX64) }
+-    if !(purpose is .Dev) || !strict { return false }
+-    // A bound .X64 is already ELF, not the unresolved "x64" spelling.
++    if !(purpose is .Dev) { return false }
++    // The opt-in does not change normal `build --dev`: a nonstrict attempt
++    // must explicitly ask for x64. Strict with no backend spelling retains
++    // the acceptance route. Explicit LLVM, malformed choices and a typed ELF
++    // request never turn into a Darwin Program. The caller still proves the
++    // physical host, target and all package/publication inputs.
++    let requested = dev_backend_of(raw) is .Some(.X64) || (strict && raw.trim() == "")
++    if !requested { return false }
+     if opts.dev_backend is .Some(backend) { return backend is .MacX64 }
+-    raw.trim() == "" || dev_backend_of(raw) is .Some(.X64)
++    true
+ }
+diff --git a/compiler/emit/dev/intel_dispatch_tests.blood b/compiler/emit/dev/intel_dispatch_tests.blood
+index 65e29f7..d4ec29d 100644
+--- a/compiler/emit/dev/intel_dispatch_tests.blood
++++ b/compiler/emit/dev/intel_dispatch_tests.blood
+@@ -20,2 +20,2 @@ test "Intel direct acceptance gate rejects translated, missing evidence and old
+-test "Intel direct acceptance requires the exact strict Program or a typed selected Test" {
++test "Intel direct acceptance requires an explicit optional or strict Program or a typed selected Test" {
+     let t: str = "x86_64-apple-darwin"
+@@ -26,3 +26,27 @@ test "Intel direct acceptance requires the exact strict Program or a typed selec
+     for raw in ["llvm", "native", "arm64", "x664", "macos-x64"] { assert !dev_macx64_request(.Dev, t, o, true, raw) }
+-    assert !dev_macx64_request(.Dev, t, o, false, "x64")
++    // Nonstrict admission is explicit only, including after the driver has
++    // resolved the request to its internal Darwin ABI for package proof.
++    for raw in ["x64", " X64 "] {
++        assert dev_macx64_request(.Dev, t, o, false, raw)
++        assert dev_macx64_request(.Dev, t, ConductBuildOptions { dev_backend:.Some(.MacX64) }, false, raw)
++        assert !dev_macx64_request(.Dev, t, ConductBuildOptions { dev_backend:.Some(.X64) }, false, raw)
++    }
++    for raw in ["", "  ", "llvm", "native", "arm64", "x664", "macos-x64"] {
++        assert !dev_macx64_request(.Dev, t, o, false, raw)
++        assert !dev_macx64_request(.Dev, t, ConductBuildOptions { dev_backend:.Some(.MacX64) }, false, raw)
++    }
++    assert dev_macx64_request(.Dev, t, ConductBuildOptions { dev_backend:.Some(.MacX64) }, true, "")
++    assert dev_macx64_request(.Dev, t, ConductBuildOptions { dev_backend:.Some(.MacX64) }, true, "x64")
++    for raw in ["llvm", "native", "arm64", "x664", "macos-x64"] {
++        assert !dev_macx64_request(.Dev, t, ConductBuildOptions { dev_backend:.Some(.MacX64) }, true, raw)
++    }
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { symbols:true }, false, "x64")
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { kind:.Dylib }, false, "x64")
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { emit_header:.Some("x.h") }, false, "x64")
++    assert !dev_macx64_request(.Dev, t, ConductBuildOptions { rt_prefix:"other" }, false, "x64")
++    assert !dev_macx64_request(.Dev, "x86_64-unknown-linux-gnu", o, false, "x64")
++    assert !dev_macx64_request(.Dev, "aarch64-apple-darwin", o, false, "x64")
++    assert !dev_macx64_request(.Release, t, o, false, "x64")
++    assert !dev_macx64_request(.Test, t, o, false, "x64")
++    assert dev_macx64_request(.Test, t, ConductBuildOptions { dev_backend:.Some(.MacX64) }, false, "x64")
+     assert !dev_macx64_request(.Release, t, o, true, "x64")
+@@ -63,3 +87,5 @@ test "Intel direct acceptance emitter declines a foreign host before publication
+         assert !dev_macx64_candidate(.Dev, t, opts, true)
++        assert !dev_macx64_candidate(.Dev, t, opts, false)
+         assert (try dev_image_backend(.Dev, t, opts, true)) is .Err(_)
++        assert (try dev_image_backend(.Dev, t, opts, false)) is .Ok(.None)
+         assert !dev_macx64_candidate(.Test, t, opts, true)

@@ -4,11 +4,24 @@ The following checks distinguish source-level results, cross-emitted object resu
 and actual runtime validation. The target is a full upstream Blood compiler plus native-kit
 on genuine x86_64 macOS 14.8.2 (23J126), with the existing 14.0 deployment floor.
 
-## Current Devin branch
+## Current Devin branch: 39-patch candidate
+
+The new optional direct Program route changes the actual compiler. The **39** ordered patches
+against `932e591be5ac93db64bb9fdc52c7ca8322485431` reconstruct Git tree
+`aae8988ac86ef0889450a2837badcb0e1c622230`, canonical source receipt SHA-256
+`3c7b32f68d0fc81a4f7618e071b49f9a1f7869e583669620edaa48fda024e3f0`.
+Use this branch's [transfer procedure](compiler/DEVIN-14.8.2-TRANSFER.md) and a **fresh**
+39-patch export. The old 38-patch transfer cannot qualify this compiler. A normal `--dev`
+build still defaults to native LLVM; the [optional Intel direct backend](compiler/DEV-BACKENDS.md)
+requires explicit opt-in. No full physical-host qualification of this compiler is claimed here.
+
+## Previous 38-patch compiler: observed native evidence, not a 39-patch result
 
 - Compiler input: `19b03a34d480bfd78d245d14f05a76490e5277c0`. Its **38** ordered patches against upstream `932e591be5ac93db64bb9fdc52c7ca8322485431` reconstruct Git tree `6c769c8e5b8f81d2bc5af33158205bf2e889ad6b`. Canonical source receipt SHA-256: `225594050041925d445ab0843f21c10baee8add877707bffc8e729fcb8cd00b3`. The [Devin Linux export](https://github.com/fassivemruzzfan/native-kit/actions/runs/51814991683) is a bootstrap input. Use the [Devin receiver](compiler/DEVIN-14.8.2-TRANSFER.md), not the historical main launcher.
 - On physical Intel macOS 14.8.2 (23J126), the candidate's standalone AVFoundation H.264/HEVC fallback and independent FFmpeg frame checks passed. No full compiler or SDK qualification is implied. Only a genuine complete native run's `qualification.json` qualifies its exact commit.
 - WebKit preflight passed on the same physical 14.8.2 host at [2123c175](https://github.com/fassivemruzzfan/native-kit/commit/2123c175fdfef64397f7f7fd4d124ca7fef1c9e9): transparent, nonfocused rendering; four independently decoded pixels; named and ephemeral profile isolation; successful cleanup and the removed marker absent after reopening in a new process. Subset receipt SHA-256: `bcdd22569395a462e92a39fab57ca2e4041a3cac5e3a5ddd1a17e98f6f6b55c1`. All six native dependency checks also passed. These are preflights, not the full self-hosted compiler, packaged SDK or corpus result.
+- Two independent clean native builds produced byte-identical `blood` (`0a1c26ffffaff365508d3dd9a578769559d11f7a8541a681ed0a256209863bc4`) and `blood-dev` (`d5dedf515a148adb08275fe27028f0a44cb5ac2362ae92411b873e10c67d885d`). The self-built compiler passed all 25 Intel-targeted regressions; the separately installed archive passed six sanitizer mode/profile checks. The pinned [0729f42 SDK test correction](https://github.com/fassivemruzzfan/native-kit/commit/0729f42d4b86a721ea2e6fc16825fd05cf905566) then passed full native SDK `make verify`, extracted clients including Swift, and live checks of 443 required system imports across sixteen providers. Tested SDK ZIP SHA-256: `b68ebe76e4b267a557fe65426f49eeed92e122e961c63f7851e16f7d32da12ec`.
+- The [Apple-linker format check](https://github.com/fassivemruzzfan/native-kit/commit/4f11a90e6f967b67e86513490feb8f8149f656aa) passed with actual chained and classic fixtures, all expected validity decisions and native Program execution. The [paired plugin reload](https://github.com/fassivemruzzfan/native-kit/commit/6d1ff575a7c15b8d6fb6b3c1957fef72692937da) ran real Mach-O dev and release host/plugins (state 10 → 11 → 14). Whole-source `load .` checked 152 packages; the first 148 distinct upstream cases all ran natively, uncached, on that fence. These are 38-patch diagnostics; they do not substitute for any case in the new full gate.
 - [Earlier Devin CI](https://github.com/fassivemruzzfan/native-kit/actions/runs/51776925822) passed the compiler and SDK on hosted **macOS 26 Intel**, with a different patch set. It is not the Sonoma receipt.
 
 ## Earlier source and host controls
