@@ -137,6 +137,10 @@ jobs:
           sw_vers
           xcodebuild -version
           xcrun clang --version
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          test -r "$SDKROOT/usr/lib/libSystem.tbd"
+          export SDKROOT
+          echo "SDKROOT=$SDKROOT" >> "$GITHUB_ENV"
           transfer="$RUNNER_TEMP/native-kit-transfer"
           if test -f "$transfer/blood-x86_64-ir.tar.gz"; then
             bash compiler/bootstrap.sh link-ir "$transfer/blood-x86_64-ir.tar.gz" "$RUNNER_TEMP/native-kit-linked"

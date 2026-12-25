@@ -44,6 +44,13 @@ intel_host() {
     [[ "${osver%%.*}" -ge 14 ]] || die "macOS 14 or newer is required"
     printf 'native host: %s %s\n' "$(uname -sm)" "$osver"
     export MACOSX_DEPLOYMENT_TARGET=14.0 BLOOD_CPU=generic
+    # Calling the absolute Xcode clang executable does not establish an SDK
+    # automatically. Without its sysroot even libSystem aliases such as -lm
+    # can be missing at the last link after hundreds of successful objects.
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path) || die "cannot resolve macOS SDK"
+    [[ -d "$SDKROOT" && -r "$SDKROOT/usr/lib/libSystem.tbd" ]] || die "invalid macOS SDK: $SDKROOT"
+    export SDKROOT
+    printf 'native macOS SDK: %s\n' "$SDKROOT"
 }
 source_receipt() {
     local action=$1 file=$2; shift 2
