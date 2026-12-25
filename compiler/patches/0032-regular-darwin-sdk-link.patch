@@ -1,0 +1,444 @@
+diff --git a/compiler/dev_arm64/provision.blood b/compiler/dev_arm64/provision.blood
+index 73602e6..f951517 100644
+--- a/compiler/dev_arm64/provision.blood
++++ b/compiler/dev_arm64/provision.blood
+@@ -15,6 +15,8 @@ struct RuntimePlan {
+     clang: str
+     modules: Vec<str>
+     flags: Vec<str>
++    // Snapshotted together: never re-discover a different link SDK after cache selection.
++    sdk: Option<str> = .None
+     toolchain: str
+     veneers: Vec<u8>
+     exports: Vec<str>
+@@ -47,7 +49,7 @@ priv fn hash_input<T: bind.Pack>(mut key: std.hash.Blake3, value: T) {
+     key.update(bytes.view_of())
+ }
+ 
+-priv fn runtime_plan(move src: blood.dev.RuntimeSource, clang: str, identity: str) -> RuntimePlan fails { blood.dev.BackendFault } {
++priv fn runtime_plan(move src: blood.dev.RuntimeSource, clang: str, identity: str, sdk: Option<str> = .None) -> RuntimePlan fails { blood.dev.BackendFault } {
+     if identity == "" { fail invalid("empty runtime toolchain identity") }
+     let target = try { compiler.rt_input_target(src.rt)? } catch { compiler.BodyGap { reason } => fail invalid(reason) }
+     if !(target is .Aarch64MacOs || target is .X86_64MacOs) { fail invalid("Darwin Program provider target required") }
+@@ -61,6 +63,7 @@ priv fn runtime_plan(move src: blood.dev.RuntimeSource, clang: str, identity: st
+         "-arch", if intel { "x86_64" } else { "arm64" }, "-O2", "-ffp-contract=off", "-fno-omit-frame-pointer",
+         if intel { "-mmacosx-version-min=14.0" } else { "-mmacosx-version-min=15.0" }, "-Wno-override-module", "-Werror=frame-larger-than",
+     ]
++    flags = blood.drive_core.cc_flags_with_apple_sysroot(move flags, sdk)
+     let cpu = src.rt.target_attrs.cpu
+     if intel {
+         if cpu != "" && cpu != "generic" { flags.push("-march=$cpu") }
+@@ -84,7 +87,7 @@ priv fn runtime_plan(move src: blood.dev.RuntimeSource, clang: str, identity: st
+     hash_input(mut key, flags)
+     hash_input(mut key, veneers)
+     for text in modules { hash_input(mut key, text) }
+-    RuntimePlan { target, hash: std.enc.hex_32(key.finish()), clang: clang.clone(), modules, exports, flags, toolchain: identity.clone(), veneers, link_args: src.link_args }
++    RuntimePlan { target, sdk: sdk.clone(), hash: std.enc.hex_32(key.finish()), clang: clang.clone(), modules, exports, flags, toolchain: identity.clone(), veneers, link_args: src.link_args }
+ }
+ 
+ priv fn arm64_clang_cmd(clang: str, args: Vec<str>, env: Vec<str>) -> std.sys.Command {
+@@ -640,8 +643,13 @@ priv fn provider_modules(plan: RuntimePlan, cache: str, objs_dir: std.os.DirFd,
+     paths
+ }
+ 
++priv fn provider_link_flags(plan: RuntimePlan) -> Vec<str> {
++    if blood.drive_core.cc_flags_have_apple_sysroot(plan.link_args) { return provision_flags(plan.target) }
++    blood.drive_core.cc_flags_with_apple_sysroot(provision_flags(plan.target), plan.sdk)
++}
++
+ priv fn write_provider(plan: RuntimePlan, cache: str, root_dir: std.os.DirFd, dir: str, workers: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.dev.BackendFault } {
+-    let args = provision_flags(plan.target)
++    let args = provider_link_flags(plan)
+     let list: str = ""
+     for sym in plan.exports { list.push("_$sym\n") }
+     let allow = "$dir/exports"
+@@ -721,7 +729,7 @@ priv fn provision_runtime(cache: str, plan: RuntimePlan, workers: u64, native_pi
+ pub struct Provisioned { dir: str, exports: Vec<str> }
+ 
+ pub fn provision(cache: str, move src: blood.dev.RuntimeSource, clang: str, identity: str, workers: u64, native_pin: Option<blood.emit.DevNativePin> = .None) -> Provisioned needs { std.os.Libc } fails { blood.dev.BackendFault } {
+-    let plan = runtime_plan(move src, clang, identity)?
++    let plan = runtime_plan(move src, clang, identity, blood.drive_core.macos_link_sdk_for(clang, true))?
+     let dir = provide { std.sys.Host } { provision_runtime(cache, plan, workers, native_pin)? }
+     Provisioned { dir, exports: move plan.exports }
+ }
+diff --git a/compiler/dev_arm64/runtime_tests.blood b/compiler/dev_arm64/runtime_tests.blood
+index df9b652..485d58f 100644
+--- a/compiler/dev_arm64/runtime_tests.blood
++++ b/compiler/dev_arm64/runtime_tests.blood
+@@ -650,3 +650,16 @@ test "serializes patch_objects and publish_objects on the shared writer lock" {
+         assert arm64_suffix_count(dir, ".patch.lock")? == 0
+     }
+ }
++
++test "Intel Program provider links and module receipts follow the selected macOS SDK" {
++    let src = fixture_runtime_source()
++    src.rt.target = "x86_64-apple-darwin"
++    let a = runtime_plan(src.clone(), "/test/clang", "clang", .Some("/SDK A"))?
++    let b = runtime_plan(src.clone(), "/test/clang", "clang", .Some("/SDK B"))?
++    assert a.flags.contains("-isysroot/SDK A") && b.flags.contains("-isysroot/SDK B")
++    assert a.hash != b.hash && module_key(a, "IR") != module_key(b, "IR")
++    assert provider_link_flags(a).contains("-isysroot/SDK A")
++    assert !provider_link_flags(b).contains("-isysroot/SDK A")
++    let explicit = RuntimePlan { link_args: ["-Wl,-syslibroot,/package"], ..a.clone() }
++    assert !provider_link_flags(explicit).contains("-isysroot/SDK A")
++}
+diff --git a/compiler/drive_core/link_policy.blood b/compiler/drive_core/link_policy.blood
+index 8eb7987..5accb38 100644
+--- a/compiler/drive_core/link_policy.blood
++++ b/compiler/drive_core/link_policy.blood
+@@ -1701,6 +1701,12 @@ pub fn link_argv_with_ver(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str
+     out.push(safe_arg_path(tmp))
+     let flag = link_effective_target_flag(target)
+     if flag != "" { out.push(flag) }
++    // Unlike Apple Silicon, Intel ld64 does not reserve LC_CODE_SIGNATURE by default.
++    // Ask for an ad-hoc placeholder so the normal in-process final-name signer can run;
++    // without it a foreign host would have to execute /usr/bin/codesign.
++    if target.llvm_target() is compiler.LlvmTarget.X86_64MacOs && link_is_image(plan.kind) {
++        out.push("-Wl,-adhoc_codesign")
++    }
+     let relocs = link_emit_relocs_args_for(plan, knobs.emit_relocs)
+     let san_args = link_sanitizer_args_for(plan, knobs.sanitizer)
+     let keep_syms = link_effective_keep_syms(plan, knobs, false)
+diff --git a/compiler/drive_core/link_policy_tests.blood b/compiler/drive_core/link_policy_tests.blood
+index 44059fb..5f3f875 100644
+--- a/compiler/drive_core/link_policy_tests.blood
++++ b/compiler/drive_core/link_policy_tests.blood
+@@ -744,7 +744,7 @@ test "drive test_runner: CDylib links standalone with hidden runtime symbols and
+     )
+     assert mac_dylib.contains("-install_name") && mac_dylib.contains("@rpath/libplug.dylib")
+     for sym in hidden { assert mac.contains("-Wl,-unexported_symbol,_$sym") }
+-    assert link_cc_program(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off) == "/usr/bin/clang"
++    assert link_cc_program_for_host(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off, true) == "/usr/bin/clang"
+ 
+     let elf_plan = LinkPlan { objects: ["lib.o"], out_path: "out/libfoo.so", kind: LinkKind.CDylib, purpose: EmitPurpose.Release, target: LINUX_X64 }
+     let elf_lld = link_argv(elf_plan.clone(), inputs.clone(), "lib.rsp", "lib.tmp", LinkLld.Versioned { ver: 23 })
+diff --git a/compiler/drive_core/toolchain/cdylib_lto_exports_tests.blood b/compiler/drive_core/toolchain/cdylib_lto_exports_tests.blood
+index d0736f4..0c41151 100644
+--- a/compiler/drive_core/toolchain/cdylib_lto_exports_tests.blood
++++ b/compiler/drive_core/toolchain/cdylib_lto_exports_tests.blood
+@@ -158,10 +158,10 @@ test "cdylib link flags use comma-safe -Xlinker pairs for version scripts and Th
+     // A separate Apple driver link must keep the matching compiler under LTO, not force /usr/bin/clang.
+     assert link_cc_program(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Thin) == "/custom/clang-23"
+     assert link_cc_program(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Full) == "/custom/clang-23"
+-    assert link_cc_program(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off) == "/usr/bin/clang"
++    assert link_cc_program_for_host(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off, true) == "/usr/bin/clang"
+     assert link_cc_program(LinkKind.Dylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Thin) == "/custom/clang-23"
+     assert link_cc_program(LinkKind.Dylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Full) == "/custom/clang-23"
+-    assert link_cc_program(LinkKind.Dylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off) == "/usr/bin/clang"
++    assert link_cc_program_for_host(LinkKind.Dylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off, true) == "/usr/bin/clang"
+ }
+ 
+ /// An LTO link codegens the bitcode again, so a Clang 19+ x86_64 Linux musl `--cdylib` compiled with
+diff --git a/compiler/drive_core/toolchain/direct_ld.blood b/compiler/drive_core/toolchain/direct_ld.blood
+index 1929065..6de6cdf 100644
+--- a/compiler/drive_core/toolchain/direct_ld.blood
++++ b/compiler/drive_core/toolchain/direct_ld.blood
+@@ -692,11 +692,11 @@ priv fn darwin_cache_key_for(resolved: str, target: Target, env: DarwinStampEnv)
+         Option.Some(dir) => dir,
+         Option.None => "unselected",
+     }
+-    let sdk_stamp = if env.is_macos && target.os() is compiler.TargetOsKind.MacOs && !is_shim {
++    let sdk_stamp = if env.is_macos && target.os() is compiler.TargetOsKind.MacOs && (!is_shim || env.sdkroot.trim().starts_with("/")) {
+         let Option.Some(st) = macos_sdk_cache_stamp(env.sdkroot, env.dev_dir, env.select_link, env.default_roots) else { return Option.None }
+         st
+     } else { "" }
+-    let env_dig = direct_ld_env_digest("b2.darwin.ld-env.v4", [
++    let env_dig = direct_ld_env_digest("b2.darwin.ld-env.v5", [
+         resolved_base,
+         env.path_env.clone(),
+         env.sdkroot.clone(),
+@@ -729,7 +729,9 @@ priv fn discover_darwin_ld_toolchain_cached_for(
+             Option.None => ()
+         }
+     }
+-    let macos_sdk = if env.is_macos && target.os() is compiler.TargetOsKind.MacOs
++    let macos_sdk = if env.is_macos && target.os() is compiler.TargetOsKind.MacOs && env.sdkroot.trim().starts_with("/") {
++        macos_explicit_sdk_path(env.sdkroot)
++    } else if env.is_macos && target.os() is compiler.TargetOsKind.MacOs
+         && resolved is .Some(p) && !darwin_is_shim_cc(p, env, host_path_file_id_follow(env.shim_ref)) {
+         macos_host_sdk_path_with(MacOsSdkEnv {
+             sdkroot: env.sdkroot.clone(),
+diff --git a/compiler/drive_core/toolchain/direct_ld_tests.blood b/compiler/drive_core/toolchain/direct_ld_tests.blood
+index daf234a..76581b5 100644
+--- a/compiler/drive_core/toolchain/direct_ld_tests.blood
++++ b/compiler/drive_core/toolchain/direct_ld_tests.blood
+@@ -1137,10 +1137,25 @@ test "Darwin direct ld probes use the installed SDK for non-shim Clang and track
+         assert dlt_line_count(count)? == 4
+         assert dlt_line_count("$dir/spawns")? == 6
+ 
+-        // The same script behind the shim must receive no injected SDK.
++        // Without an explicit SDK, leave the shim's own discovery alone.
+         assert discover_darwin_ld_toolchain_cached_for(cache, shim, MACOS_ARM64, env) is .None
+         assert dlt_line_count(count)? == 4
+         assert dlt_line_count("$dir/spawns")? == 8
++        // With an explicit SDK, both executable and dylib probes get the selected physical
++        // path even through the shim. Retargeting the alias invalidates the cached raw-ld recipe.
++        let override = DarwinStampEnv { sdkroot: sdk.clone(), ..env.clone() }
++        let .Some(o1) = discover_darwin_ld_toolchain_cached_for(cache, shim, MACOS_ARM64, override) else { assert false; return }
++        let sdk28 = "$clt/SDKs/MacOSX28.sdk"
++        assert (link_flag_value(o1.exe_prefix, "-syslibroot") ?? "") == sdk28
++        assert (link_flag_value(o1.shared_prefix, "-syslibroot") ?? "") == sdk28
++        assert dlt_line_count(count)? == 6
++        std.os.unlink(sdk)?
++        provide { DirectLdTestSymlink } {
++            let _: i32 = DirectLdTestSymlink.symlink("MacOSX27.sdk", sdk)?
++        }
++        let .Some(o2) = discover_darwin_ld_toolchain_cached_for(cache, shim, MACOS_ARM64, override) else { assert false; return }
++        assert (link_flag_value(o2.exe_prefix, "-syslibroot") ?? "") == "$clt/SDKs/MacOSX27.sdk"
++        assert dlt_line_count(count)? == 8
+     }
+ }
+ 
+diff --git a/compiler/drive_core/toolchain/link_apple.blood b/compiler/drive_core/toolchain/link_apple.blood
+index 8f36d72..701e9fb 100644
+--- a/compiler/drive_core/toolchain/link_apple.blood
++++ b/compiler/drive_core/toolchain/link_apple.blood
+@@ -173,7 +173,7 @@ priv fn macos_host_sdk_path_with(env: MacOsSdkEnv) -> Option<str> needs { std.os
+         if !host_tool_name_valid(ov) { return .None }
+         return macos_probe_xcrun_sdk(.Some(ov), env.xcrun_mode)
+     }
+-    if macos_probe_xcrun_sdk(.None, env.xcrun_mode) is .Some(p) { return .Some(p) }
++    if macos_probe_xcrun_sdk(.Some("macosx"), env.xcrun_mode) is .Some(p) { return .Some(p) }
+     macos_sdk_dir_in_env(env.dev_dir, env.select_link, env.default_roots)
+ }
+ 
+@@ -189,14 +189,31 @@ priv fn macos_host_sdk_path() -> Option<str> needs { std.os.Libc } {
+     })
+ }
+ 
+-/// Apple's shim supplies its own SDK. Other Clang drivers need a command-line sysroot
+-/// to override any stale SDK in the configuration for the deployment target.
+-pub fn macos_link_sdk_for(cc_prog: str) -> Option<str> needs { std.os.Libc } {
+-    if !(std.os.target() is .MacOs) || !link_cc_is_clang(cc_prog) { return .None }
++/// An explicitly selected absolute SDK may be mounted beneath a path with spaces or a
++/// retargetable MacOSX.sdk symlink. Put its resolved path in each compile/link recipe,
++/// so Clang's config cannot override the environment and receipt keys follow SDK switches.
++priv fn macos_explicit_sdk_path(raw: str) -> Option<str> needs { std.os.Libc } {
++    let p = raw.trim()
++    if !p.starts_with("/") || p == "/" || !macos_sdk_is_dir(p) { return .None }
++    darwin_resolve_existing_opt(p)
++}
++
++/// All Mac-target Clang drivers, including Apple's shim, honor an explicit absolute SDK.
++/// Without it, only a native macOS host may discover Xcode/CLT; never run xcrun or infer a
++/// host SDK while cross-compiling. Apple's unconfigured shim supplies its own default for
++/// ordinary links. A content-addressed provider passes pin_shim=true so even the implicit
++/// SDK is recorded in the reusable module/dylib recipe before any compiler child starts.
++pub fn macos_link_sdk_for(cc_prog: str, pin_shim: bool = false) -> Option<str> needs { std.os.Libc } {
++    if !link_cc_is_clang(cc_prog) { return .None }
++    let raw = env_text("SDKROOT").trim()
++    if !(std.os.target() is .MacOs) && !raw.starts_with("/") { return .None }
+     let .Some(resolved) = link_resolve_cc_path_in(cc_prog, env_text("PATH"), [], PathStyle.Posix) else { return .None }
++    if raw.starts_with("/") { return macos_explicit_sdk_path(raw) }
++    if !(std.os.target() is .MacOs) { return .None }
+     let shim_fid = host_path_file_id_follow(DARWIN_CLANG_SHIM)
+-    if darwin_is_shim_path(resolved, DARWIN_CLANG_SHIM, DARWIN_CC_SHIM, shim_fid) { return .None }
+-    macos_host_sdk_path()
++    if !pin_shim && darwin_is_shim_path(resolved, DARWIN_CLANG_SHIM, DARWIN_CC_SHIM, shim_fid) { return .None }
++    let .Some(p) = macos_host_sdk_path() else { return .None }
++    darwin_resolve_existing_opt(p)
+ }
+ 
+ /// The refusal an Apple app target with no installed SDK gets, naming the SDK and the one
+@@ -461,6 +478,17 @@ pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scr
+     if plan.target.is_elf() {
+         return link_elf_static_archive(plan, inputs, cc_path, scratch, started_ns)?
+     }
++    // /usr/bin/libtool and /usr/bin/ld are unrelated GNU tools on many non-Mac hosts.
++    // LLVM's Darwin archive writer uses the same deterministic file-list interface. Its
++    // ld64.lld does not implement Apple's relocatable "ld -r" prelink for prefixed archives.
++    let archive_tool = if std.os.macos() { apple_libtool_program() } else {
++        if rt_prefix_effective(plan.rt_prefix) != "" {
++            fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "a prefixed Apple static archive needs Apple ld -r on macOS" }
++        }
++        find_host_tool("llvm-libtool-darwin", ToolKind.Llvm) ?? fail LinkFault.Cc {
++            at: "archive ${plan.out_path}", exit: 1u32, stderr: "cross-archiving Mach-O requires llvm-libtool-darwin on PATH, or build the archive natively on macOS",
++        }
++    }
+     let filelist = "${scratch.rsp}.filelist"
+     let prelink_exp = "${scratch.rsp}.prelink.exp"
+     let stage_dir = "${scratch.rsp}.d"
+@@ -492,7 +520,7 @@ pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scr
+         link_run_tool(ld, "prelink ${plan.out_path}", Option<Target>.None)?
+         write_rsp(filelist, "${prelink_obj}\n")?
+     }
+-    let cmd = std.sys.command(apple_libtool_program())
++    let cmd = std.sys.command(archive_tool)
+     std.sys.arg(mut cmd, "-static")
+     std.sys.arg(mut cmd, "-D")
+     std.sys.arg(mut cmd, "-no_warning_for_no_symbols")
+diff --git a/compiler/drive_core/toolchain/link_apple_tests.blood b/compiler/drive_core/toolchain/link_apple_tests.blood
+index 6226c13..c8d3855 100644
+--- a/compiler/drive_core/toolchain/link_apple_tests.blood
++++ b/compiler/drive_core/toolchain/link_apple_tests.blood
+@@ -380,13 +380,15 @@ test "macOS host SDK selection respects SDKROOT, xcrun, developer selection and
+             let clang = "$dir/brew/bin/clang"
+             dlt_write_exec(gcc, "#!/bin/sh\nexit 0\n")?
+             dlt_write_exec(clang, "#!/bin/sh\nexit 0\n")?
+-            assert macos_link_sdk_for("/usr/bin/clang") is .None
++            let current = macos_explicit_sdk_path(env_text("SDKROOT"))
++            assert macos_link_sdk_for("/usr/bin/clang") == current
+             assert macos_link_sdk_for("/usr/bin/cc") is .None
+             assert macos_link_sdk_for("/nonexistent/clang") is .None
+             assert macos_link_sdk_for(gcc) is .None
+             let sdk = macos_link_sdk_for(clang)
+             assert sdk is .Some
+-            assert sdk == macos_host_sdk_path()
++            assert sdk == darwin_resolve_existing_opt(macos_host_sdk_path() ?? "")
++            assert macos_link_sdk_for("/usr/bin/clang", true) == sdk
+         }
+     }
+ }
+@@ -1208,3 +1210,91 @@ test "drive test_runner: in-process signing maps pre-write faults to Fallback an
+         }
+     }
+ }
++
++/// Exercise the real regular link entry on Linux with independently authored link stubs.
++/// The wrapper erases ambient SDKROOT so success is impossible without explicit argv.
++test "Intel macOS ordinary Clang links pin a mounted SDK without using host discovery" {
++    if !(std.os.target() is .Linux) { return }
++    provide { std.os.Libc } {
++        let .Some(clang) = link_on_path_style(env_text("PATH"), "clang", PathStyle.Posix) else { return }
++        let .Some(ld) = link_on_path_style(env_text("PATH"), "ld64.lld", PathStyle.Posix) else { return }
++        let dir = scratch_work_dir("regular-intel-macos-sdk")?
++        defer { std.os.remove_all(dir) ?? () }
++        let sdk = "$dir/Selected Mac SDK"
++        let alias = "$dir/MacOSX.sdk"
++        let driver = "$dir/tool/clang"
++        let lib = "$sdk/usr/lib"
++        std.os.mkdir_all(lib)?
++        provide { DirectLdTestSymlink } { let _ = DirectLdTestSymlink.symlink(sdk, alias)? }
++        let tbd = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ x86_64-macos ]\n    symbols: [ _sonoma_sdk_probe, dyld_stub_binder ]\n...\n"
++        write_rsp("$lib/libSystem.tbd", tbd)?
++        write_rsp("$lib/libm.tbd", tbd)?
++        let names: Vec<str> = ["SDKROOT", "BLOOD_DIRECT_LD", "MACOSX_DEPLOYMENT_TARGET", "TEST_DARWIN_CLANG", "TEST_DARWIN_LD", "TEST_DARWIN_ARGV"]
++        let saved = letest_save_env(names)
++        defer { letest_restore_env(names, saved) }
++        host_setenv("TEST_DARWIN_CLANG", clang)
++        host_setenv("TEST_DARWIN_LD", ld)
++        host_setenv("TEST_DARWIN_ARGV", "$dir/args")
++        host_setenv("BLOOD_DIRECT_LD", "0")
++        host_setenv("MACOSX_DEPLOYMENT_TARGET", "14.8.2")
++        dlt_write_exec(driver, "#!/bin/sh\nunset SDKROOT\ncase \"$$1\" in --version|-dumpmachine) ;; *) printf '%s\\n' \"$$@\" > \"$$TEST_DARWIN_ARGV\" ;; esac\nexec \"$$TEST_DARWIN_CLANG\" -Wno-unused-command-line-argument -mlinker-version=650.9 -fuse-ld=\"$$TEST_DARWIN_LD\" \"$$@\"\n")?
++        write_rsp("$dir/main.c", "extern int sonoma_sdk_probe(void); int main(void) { return sonoma_sdk_probe(); }\n")?
++        let tf = link_effective_target_flag(MACOS_X64)
++        assert run_cmd_ok([driver.clone(), tf.clone(), "-O1", "-c", "$dir/main.c", "-o", "$dir/plain.o"])
++        assert run_cmd_ok([driver.clone(), tf.clone(), "-O1", "-flto=thin", "-c", "$dir/main.c", "-o", "$dir/thin.o"])
++        let plan = LinkPlan { objects: ["$dir/plain.o"], out_path: "$dir/app", target: MACOS_X64 }
++        // Negative control: bare aliases are not looked up with xcrun or the host OS.
++        for name in ["", "macosx", "/", "$dir/missing"] {
++            host_setenv("SDKROOT", name)
++            assert macos_link_sdk_for(driver) is .None
++        }
++        let absent = (try link_objects_with(plan, LinkInputs {}, driver)).ok()
++        assert absent is .None && !std.os.exists(plan.out_path)?
++        host_setenv("SDKROOT", alias)
++        let canonical = darwin_resolve_existing_opt(sdk) ?? ""
++        assert canonical != "" && (macos_link_sdk_for(driver) ?? "") == canonical
++        for (file, kind, lto) in [("app", LinkKind.Executable, LtoMode.Off), ("thin", LinkKind.Executable, LtoMode.Thin), ("libprobe.dylib", LinkKind.CDylib, LtoMode.Off)] {
++            let obj = if lto is .Thin { "$dir/thin.o" } else { "$dir/plain.o" }
++            let lp = LinkPlan { objects: [obj], out_path: "$dir/$file", kind, purpose: .Release, knobs: LinkKnobs { lto }, ..plan.clone() }
++            let _ = try { link_objects_with(lp, LinkInputs {}, driver)? } catch {
++                LinkFault.Cc { at, stderr, .. } => fail std.sys.io(.Invalid, "$at: $stderr"),
++                LinkFault.Spawn { at, path } => fail std.sys.io(.Invalid, "$at: could not spawn $path"),
++                _ => ?,
++            }
++            let flags = link_test_read_text("$dir/args")?
++            assert flags.split("\n").contains("-isysroot$canonical")
++            let disk = system_disk()
++            let bytes = disk_read(mut disk, lp.out_path)?
++            let .Some(image) = binfmt.parse_macho64(bytes.view_of()) else { assert false; return }
++            assert image.header.cputype == binfmt.CPU_TYPE_X86_64
++            assert image.build is .Some(bv) && bv.platform == 1u32 && bv.minos == 0x000e_0000u32
++            let .Some(parts) = binfmt.signature_parts(image) else { assert false; return }
++            let cd = binfmt.read_code_directory(bytes.view_of(), parts)?
++            assert cd.n_code > 0u64 && cd.code_limit > 0u64
++            assert link_bytes_has(bytes.view_of(), "/usr/lib/libSystem.B.dylib") && link_bytes_has(bytes.view_of(), "_sonoma_sdk_probe")
++        }
++        if find_host_tool("llvm-libtool-darwin", ToolKind.Llvm) is .Some(_) {
++            write_rsp("$dir/archive.c", "int sonoma_archive_value(void) { return 73; }\n")?
++            assert run_cmd_ok([driver.clone(), tf.clone(), "-c", "$dir/archive.c", "-o", "$dir/archive.o"])
++            let archive = LinkPlan { objects: ["$dir/archive.o"], kind: .StaticLib, out_path: "$dir/probe.a", ..plan.clone() }
++            let _ = link_objects_with(archive, LinkInputs {}, driver)?
++            let disk = system_disk()
++            let raw = disk_read(mut disk, archive.out_path)?
++            assert link_bytes_has(raw.view_of(), "!<arch>\n") && link_bytes_has(raw.view_of(), "_sonoma_archive_value")
++            write_rsp("$dir/client.c", "extern int sonoma_archive_value(void); int main(void) { return sonoma_archive_value(); }\n")?
++            assert run_cmd_ok([driver.clone(), tf.clone(), "-c", "$dir/client.c", "-o", "$dir/client.o"])
++            let client = LinkPlan { objects: ["$dir/client.o"], out_path: "$dir/client", ..plan.clone() }
++            let _ = link_objects_with(client, LinkInputs { native_objs: [archive.out_path.clone()] }, driver)?
++            let exe = disk_read(mut disk, client.out_path)?
++            assert link_bytes_has(exe.view_of(), "_sonoma_archive_value")
++            let prefixed = LinkPlan { rt_prefix: "side", out_path: "$dir/refused.a", ..archive.clone() }
++            assert (try link_objects_with(prefixed, LinkInputs {}, driver)).ok() is .None
++        }
++        // A caller-provided linker sysroot remains authoritative.
++        let missing = LinkInputs { ld_flags: ["-isysroot", "$dir/explicit-missing"] }
++        let refused = (try link_objects_with(LinkPlan { out_path: "$dir/refused", ..plan.clone() }, missing, driver)).ok()
++        assert refused is .None && !std.os.exists("$dir/refused")?
++        let flags = link_test_read_text("$dir/args")?
++        assert !flags.contains("-isysroot$canonical") && flags.contains("-isysroot\n$dir/explicit-missing\n")
++    }
++}
+diff --git a/compiler/drive_core/toolchain/link_flags_tests.blood b/compiler/drive_core/toolchain/link_flags_tests.blood
+index 816a77b..4adfb22 100644
+--- a/compiler/drive_core/toolchain/link_flags_tests.blood
++++ b/compiler/drive_core/toolchain/link_flags_tests.blood
+@@ -434,7 +434,7 @@ test "drive link flags: Darwin dylibs use dynamic lookup without stripping expor
+     assert !argv.contains("-Wl,-x")
+     assert !argv.contains("-Wl,-s")
+     assert !argv.contains("-shared")
+-    assert link_cc_program(LinkKind.Dylib, mac, "/custom/clang-23", LtoMode.Off) == "/usr/bin/clang"
++    assert link_cc_program_for_host(LinkKind.Dylib, mac, "/custom/clang-23", LtoMode.Off, true) == "/usr/bin/clang"
+     assert link_cc_program(LinkKind.Dylib, mac, "/custom/clang-23", LtoMode.Thin) == "/custom/clang-23"
+     assert link_cc_program(LinkKind.Dylib, mac, "/custom/clang-23", LtoMode.Full) == "/custom/clang-23"
+     assert link_cc_program(LinkKind.Executable, mac, "/custom/clang-23", LtoMode.Off) == "/custom/clang-23"
+diff --git a/compiler/drive_core/toolchain/link_toolchain.blood b/compiler/drive_core/toolchain/link_toolchain.blood
+index 7be7428..5f57411 100644
+--- a/compiler/drive_core/toolchain/link_toolchain.blood
++++ b/compiler/drive_core/toolchain/link_toolchain.blood
+@@ -386,13 +386,18 @@ pub fn cc_resolve_for_target(cc_path: str, target: Target) -> str needs { std.os
+     cc_path.clone()
+ }
+ 
+-/// Apple's linker owns Mach-O shared-library links, even when BLOOD_CC selects another clang for IR
+-/// — except a ThinLTO or full-LTO shared library (`--dylib` or `--cdylib`), whose bitcode must link
++/// On macOS Apple's linker owns non-LTO Mach-O shared-library links. On a foreign host the
++/// native Apple shim does not exist; use the caller's selected cross driver and SDK.
++/// A ThinLTO or full-LTO shared library (`--dylib` or `--cdylib`) must link
+ /// through the same compiler driver that emitted it so its matching `libLTO.dylib` reads the
+ /// bitcode version.
+ pub fn link_cc_program(kind: LinkKind, target: Target, cc_path: str, lto: LtoMode) -> str {
+-    if link_is_shared(kind) && target.obj_format() is compiler.ObjFormat.MachO {
+-        if !(lto is LtoMode.Off) { cc_path.clone() } else { "/usr/bin/clang" }
++    link_cc_program_for_host(kind, target, cc_path, lto, std.os.macos())
++}
++
++priv fn link_cc_program_for_host(kind: LinkKind, target: Target, cc_path: str, lto: LtoMode, host_macos: bool) -> str {
++    if host_macos && link_is_shared(kind) && target.obj_format() is compiler.ObjFormat.MachO && lto is .Off {
++        "/usr/bin/clang"
+     } else { cc_path.clone() }
+ }
+ 
+diff --git a/compiler/drive_core/toolchain/link_toolchain_tests.blood b/compiler/drive_core/toolchain/link_toolchain_tests.blood
+index 3db14b4..6f7087a 100644
+--- a/compiler/drive_core/toolchain/link_toolchain_tests.blood
++++ b/compiler/drive_core/toolchain/link_toolchain_tests.blood
+@@ -120,13 +120,13 @@ test "drive test_runner: the executable linker driver stays the system compiler,
+     assert link_cc_program(LinkKind.Executable, MACOS_ARM64, "clang", LtoMode.Off) == "clang"
+     assert link_cc_program(LinkKind.Executable, LINUX_X64, "clang-23", LtoMode.Off) == "clang-23"
+     assert link_cc_program(LinkKind.Executable, Target.parse("aarch64-apple-macosx15.0")?, "/usr/bin/clang", LtoMode.Off) == "/usr/bin/clang"
+-    assert link_cc_program(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off) == "/usr/bin/clang"
++    assert link_cc_program_for_host(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off, true) == "/usr/bin/clang"
+     assert link_cc_program(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Thin) == "/custom/clang-23"
+     assert link_cc_program(LinkKind.CDylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Full) == "/custom/clang-23"
+-    assert link_cc_program(LinkKind.Dylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off) == "/usr/bin/clang"
++    assert link_cc_program_for_host(LinkKind.Dylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Off, true) == "/usr/bin/clang"
+     assert link_cc_program(LinkKind.Dylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Thin) == "/custom/clang-23"
+     assert link_cc_program(LinkKind.Dylib, MACOS_ARM64, "/custom/clang-23", LtoMode.Full) == "/custom/clang-23"
+-    assert link_cc_program(LinkKind.Dylib, MACOS_ARM64, "/usr/bin/gcc", LtoMode.Off) == "/usr/bin/clang"
++    assert link_cc_program_for_host(LinkKind.Dylib, MACOS_ARM64, "/usr/bin/gcc", LtoMode.Off, true) == "/usr/bin/clang"
+     assert link_cc_program(LinkKind.Dylib, MACOS_ARM64, "/usr/bin/gcc", LtoMode.Thin) == "/usr/bin/gcc"
+     assert link_cc_program(LinkKind.Dylib, LINUX_X64, "/custom/clang-23", LtoMode.Off) == "/custom/clang-23"
+     assert link_driver_is_clang(MACOS_ARM64, LinkKind.Dylib, "/custom/clang-23", LtoMode.Off)

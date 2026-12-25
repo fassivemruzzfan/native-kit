@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Execute the actual packaged driver; validate fresh per-invocation K2, child and worker evidence."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -108,6 +109,28 @@ test "seeded_tape" (seed: u64, mut t: std.Tape) {{
         sealed()
     jit = {"BLOOD_DEV_JIT": "1"}
     native("resident-pass", "greets", "jit", jit)
+    # This is the first Test in a brand-new DB: it must produce exactly one indexed
+    # Darwin Test stream. The capture already proves that the actual case ran on the
+    # JIT, not exec/VM. Independently prove the case body and its helper are local,
+    # mutable direct machine bodies rather than LLVM code hiding behind that receipt.
+    streams = db/"k2-objects/dev-macos-x64/streams"
+    products = list(streams.glob("*.bin"))
+    require(len(products) == 1, "expected the original Test's sole indexed Intel stream")
+    selected = products[0]
+    for suffix in (".intel.index", ".intel.receipt"):
+        require(selected.with_suffix(suffix).is_file(), "unsealed original Test stream")
+    proof = subprocess.run([sys.executable, "-B", str(Path(__file__).parent/"tests/starter-direct/verify_slots.py"),
+                            str(selected), "--role", "test", "--controls"], check=True,
+                           capture_output=True, text=True)
+    result = json.loads(proof.stdout)
+    require(set(result["app"]) == {"greet", "greets"} and len(result["rejected"]) == 8,
+            "missing selected case/helper or mutation controls")
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(selected)], check=True)
+    result["selected_sha256"] = hashlib.sha256(selected.read_bytes()).hexdigest()
+    result["source_sha256"] = hashlib.sha256((ws/"demo/main.blood").read_bytes()).hexdigest()
+    require(result["source_sha256"] == "cbf3b7295cf266a14e7222fd0c73a0d9cfa772e636ddde970025e0735325c175",
+            "first resident pass did not use the unmodified pinned upstream starter source")
+    (area/"resident-pass/source-bodies.json").write_text(json.dumps(result, indent=2)+"\n")
     for i in (1, 2):
         native(f"resident-no-cohort-{i}", "greets", "jit", dict(jit, BLOOD_TEST_COHORT="0"))
     starter = ws/"demo/main.blood"; good = starter.read_text()

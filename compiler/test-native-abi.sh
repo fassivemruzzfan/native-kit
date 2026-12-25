@@ -13,8 +13,9 @@ case "${1:-}" in
       [[ ${os%%.*} -ge 14 ]] || { echo 'macOS 14+ required' >&2; exit 2; }
       target=macos-x64; cc=$(xcrun --sdk macosx --find clang); symbol_prefix=_
       sdk=$(xcrun --sdk macosx --show-sdk-path)
+      [[ $sdk = /* && -r "$sdk/usr/lib/libSystem.tbd" ]] || { echo 'invalid selected macOS SDK' >&2; exit 2; }
       export MACOSX_DEPLOYMENT_TARGET=14.0
-      flags=(-isysroot "$sdk" -arch x86_64 -mmacosx-version-min=14.0); libs=();;
+      flags=(-arch x86_64 -mmacosx-version-min=14.0 -isysroot "$sdk"); libs=();;
   --linux-smoke) [[ $# -eq 1 && $(uname -sm) == 'Linux x86_64' ]] ||
         { echo '--linux-smoke requires Linux x86_64' >&2; exit 2; }
       echo 'Linux-only harness smoke; NOT a Darwin acceptance run.'

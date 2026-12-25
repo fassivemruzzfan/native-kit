@@ -42,11 +42,16 @@ static void OwnedWindow(WKWebView *web) {
           @"Runtime did not create a transparent, non-key, mouse-ignoring window");
     Check(!NSRunningApplication.currentApplication.active,@"Hidden WebKit control took focus");
     // Ask about this window only; never capture or enumerate other apps' windows.
-    NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow,
-                                                                (CGWindowID)w.windowNumber));
-    Check(rows != nil,@"WindowServer could not describe the test window");
+    // This API expects raw CGWindowID values, not NSNumbers or other CF objects.
+    const void *wid = (const void *)(uintptr_t)(CGWindowID)w.windowNumber;
+    CFArrayRef ids = CFArrayCreate(kCFAllocatorDefault,&wid,1,NULL);
+    Check(ids != NULL,@"Cannot describe this window");
+    NSArray *rows = CFBridgingRelease(CGWindowListCreateDescriptionFromArray(ids));
+    CFRelease(ids);
+    Check(rows.count == 1,@"WindowServer could not identify our one ordered test window");
     for (NSDictionary *row in rows) {
-        Check([row[(__bridge id)kCGWindowOwnerPID] intValue] == getpid(),@"Unexpected window metadata");
+        Check([row[(__bridge id)kCGWindowNumber] unsignedIntValue] == (CGWindowID)w.windowNumber &&
+              [row[(__bridge id)kCGWindowOwnerPID] intValue] == getpid(),@"Unexpected window metadata");
         if ([row[(__bridge id)kCGWindowIsOnscreen] boolValue])
             Check(row[(__bridge id)kCGWindowAlpha] && [row[(__bridge id)kCGWindowAlpha] doubleValue] == 0,
                   @"Test window was visibly on screen");

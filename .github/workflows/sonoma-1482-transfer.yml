@@ -1,0 +1,130 @@
+name: Exact Intel Sonoma 14.8.2 transfer (Linux IR only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/sonoma-1482-transfer.pin']
+
+# Inert until maintainers pin one finalized source commit. Unlike intel.yml this
+# does not wait for older macOS jobs in the full compiler/SDK concurrency group.
+permissions: {}
+concurrency:
+  group: sonoma-1482-linux-transfer-main
+  cancel-in-progress: false
+
+jobs:
+  transfer:
+    if: github.repository == 'fassivemruzzfan/native-kit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+    env:
+      BLOOD_THREADS: '1'
+      BLOOD_JOBS: '1'
+      BLOOD_HOST_PROJECTION: '0'
+      COPYFILE_DISABLE: '1'
+    steps:
+      - name: Read the trusted pin and orchestration from main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test provenance and archive guards
+        run: python3 -B -m unittest discover -s .github/sonoma-transfer -p 'test_*.py' -v
+      - name: Select pinned source, reuse an exact artifact, or follow an existing active Linux job
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/sonoma-transfer/plan.py
+      - name: Check out only the selected fork source for the build
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: pinned-source
+          ref: ${{ steps.plan.outputs.source }}
+          persist-credentials: false
+      - name: Export fresh verified Intel Darwin IR with the pinned upstream seed
+        if: steps.plan.outputs.mode == 'build'
+        working-directory: pinned-source
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = 'Linux x86_64'
+          python3 -B compiler/test_source_receipt.py
+          bash compiler/bootstrap.sh emit-linux "$RUNNER_TEMP/sonoma-export"
+      - name: Download the exact prior archive instead of repeating a source build
+        if: steps.plan.outputs.mode != 'build'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ steps.plan.outputs.artifact_id }}
+          SIZE: ${{ steps.plan.outputs.size }}
+          DIGEST: ${{ steps.plan.outputs.digest }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sonoma-export"
+          mkdir "$work"
+          curl --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --connect-timeout 15 --max-time 900 --max-filesize "$SIZE" \
+            -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/fassivemruzzfan/native-kit/actions/artifacts/$ARTIFACT/zip" \
+            -o "$work/original.zip"
+          unset GH_TOKEN
+          python3 -B .github/sonoma-transfer/verify.py unzip "$work/original.zip" "$work/transfer" "$SIZE" "$DIGEST"
+      - name: Reconstruct only the pinned source tree to verify an existing export
+        if: steps.plan.outputs.mode != 'build'
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/sonoma-export/source"
+          upstream=932e591be5ac93db64bb9fdc52c7ca8322485431
+          git init -q "$src"
+          git -C "$src" remote add origin https://github.com/anomalyco/blood.git
+          GIT_TERMINAL_PROMPT=0 git -C "$src" fetch --quiet --depth=1 --no-tags origin "$upstream"
+          git -C "$src" checkout -q --detach FETCH_HEAD
+          for p in "$GITHUB_WORKSPACE"/pinned-source/compiler/patches/*.patch; do
+            git -C "$src" apply --index --check "$p"; git -C "$src" apply --index "$p"
+          done
+      - name: Verify inner transfer checksum, target, shard inventory and exact patched Git tree
+        env:
+          SOURCE: ${{ steps.plan.outputs.source }}
+          ORIGINAL_RUN: ${{ steps.plan.outputs.original_run }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sonoma-export"
+          if test "$ORIGINAL_RUN" = 0; then ORIGINAL_RUN="$GITHUB_RUN_ID"; fi
+          python3 -B .github/sonoma-transfer/verify.py inspect "$work/transfer" \
+            "$GITHUB_WORKSPACE/pinned-source" "$work/source" "$work/receipt" "$SOURCE" "$ORIGINAL_RUN"
+      - name: Publish standard IR transfer and its SHA256SUMS (not a native binary)
+        id: upload
+        if: steps.plan.outputs.mode != 'dedicated'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sonoma-1482-linux-ir-${{ steps.plan.outputs.source }}
+          path: ${{ runner.temp }}/sonoma-export/transfer/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Publish source and transfer receipts separately
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sonoma-1482-source-receipt-${{ steps.plan.outputs.source }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sonoma-export/receipt/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Link the verified transfer and state exactly what was not tested
+        env:
+          SOURCE: ${{ steps.plan.outputs.source }}
+          MODE: ${{ steps.plan.outputs.mode }}
+          NEW_ID: ${{ steps.upload.outputs.artifact-id }}
+          EXISTING_ID: ${{ steps.plan.outputs.artifact_id }}
+          EXISTING_RUN: ${{ steps.plan.outputs.original_run }}
+        run: |
+          set -euo pipefail
+          run="$GITHUB_RUN_ID"; id="$NEW_ID"
+          if test "$MODE" = dedicated; then run="$EXISTING_RUN"; id="$EXISTING_ID"; fi
+          test -n "$id"
+          {
+            printf 'Verified Linux-exported Intel Darwin IR for fork commit `%s`.\n\n' "$SOURCE"
+            printf '[Download standard transfer](https://github.com/%s/actions/runs/%s/artifacts/%s)\n\n' "$GITHUB_REPOSITORY" "$run" "$id"
+            printf '%s\n' 'This is a bootstrap input, not proof that the compiler or SDK ran on Intel macOS 14.8.2.'
+          } >> "$GITHUB_STEP_SUMMARY"

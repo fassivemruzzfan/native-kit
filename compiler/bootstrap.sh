@@ -222,6 +222,9 @@ case "$1" in
             "compiler/emit/dev/intel_selection_tests.blood|K2 Intel Program cannot be admitted" \
             "compiler/runner/selected_test_exec_tests.blood|K2 Intel JIT requires isolated tests" \
             "compiler/emit/emit_ir_macos_bundle_tests.blood|standalone macOS bundles select the native SDK" \
+            "compiler/drive_core/toolchain/link_apple_tests.blood|macOS driver and direct links override a stale Homebrew Clang SDK" \
+            "compiler/drive_core/toolchain/direct_ld_tests.blood|Darwin direct ld probes use the installed SDK" \
+            "compiler/dev_arm64/runtime_tests.blood|Intel Program provider links and module receipts" \
             "compiler/emit/dev_incremental_tests.blood|dev_lower_input and dev_stage_units inline leaves, record deps, and fail closed" \
             "compiler/comptime/wx_tests.blood|Darwin native comptime selects" \
             "compiler/comptime/wire_tests.blood|tagged cell frees its owned fields once and retry fails closed NullPointer" \

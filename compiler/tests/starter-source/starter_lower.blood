@@ -1,0 +1,61 @@
+/// Process 2. No QuerySession or frontend is linked; consume output from the pinned source
+/// producer only after verifying its authentic LinkInputs, source rows and canonical digest.
+namespace blood.emit;
+
+priv struct StarterLowerFault { reason: str }
+priv fn sl_err(msg: str) -> StarterLowerFault { StarterLowerFault { reason: msg.clone() } }
+
+priv fn sl_read(path:str)->Vec<u8> needs { std.sys.Fs } fails { StarterLowerFault } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,67108864u64) ?? fail sl_err("missing or unreadable $path")
+    bytes.into_vec()
+}
+
+priv fn sl_run(base:str) needs { std.sys.Fs, std.os.Libc } fails { StarterLowerFault } {
+    let link_bytes = sl_read("$base/selection.link")?
+    let link = blood_core.unpacked<blood.query.LinkInputs>(link_bytes.view_of()) ?? fail sl_err("link schema mismatch")
+    let .Main { entry } = link.request.roots else { fail sl_err("not a standalone source program") }
+    if link.request.target != "x86_64-apple-darwin" { fail sl_err("cross-target selection mismatch") }
+    let pool = GluePool {}
+    let seen = Set.new<str>()
+    for label in ["main","greet"] {
+        let row = blood_core.unpacked<blood.query.DevRow>(sl_read("$base/$label.row")?.view_of()) ?? fail sl_err("row schema mismatch")
+        if row.name.ns != "demo" || row.name.pkg != "demo" || blood.ingest.vis_label(row.name.label) != label { fail sl_err("wrong original app member") }
+        if label == "main" && blood.query.as_lineage(row.key.id) != entry { fail sl_err("app member is not the selected main root") }
+        let matching = 0u64
+        for selected in link.units {
+            if selected.memo == row.memo && selected.id == row.id && selected.stamp == row.stamp && selected.key == row.key && selected.name == row.name { matching += 1u64 }
+        }
+        if matching != 1u64 { fail sl_err("app row not uniquely named by the real sealed link") }
+        let raw = sl_read("$base/$label.uin")?
+        let uin = blood_core.unpacked<compiler.UnitInput>(raw.view_of()) ?? fail sl_err("unit schema mismatch")
+        if blood.digest("b2.query.dev-unit.v1",raw.view_of()) != row.stamp || blood_core.packed(uin) != raw || uin.target != link.request.target || !(uin.rt_mode is .Program) { fail sl_err("source unit or target stamp mismatch") }
+        let expected = "_${compiler.sym_ident(compiler.unit_sym_text(uin.self_sym.fn_sym))}"
+        let lowered = try dev_lower_input(move uin,row.owner,row.process,mut pool,mut seen)
+        let out = match move lowered {
+            .Ok(result) => move result
+            .Err(EmitFault.BodyGap { item, reason }) => fail sl_err("$item: $reason")
+            .Err(_) => fail sl_err("unexpected verifier failure")
+        }
+        let obj = match move out {
+            .Ok((obj,_,_)) => move obj
+            .Err(gap) => fail sl_err("$label native lowering declined: ${gap.reason}")
+        }
+        if !(obj.target is .X86_64) || obj.symbols.len() == 0u64 || obj.symbols[0].name != expected || obj.text.len() < 2u64 { fail sl_err("wrong projected app symbol") }
+        let count = obj.text.len()
+        let nr = obj.relocs.len()
+        std.sys.Fs.write("$base/$label.objpack",blood_core.packed(obj)) ?? fail sl_err("save native ObjImage")
+        let bytes = (try compiler.macho64_object_bytes(obj)).ok() ?? fail sl_err("Mach-O writer declined true source unit")
+        std.sys.Fs.write("$base/$label.o",bytes) ?? fail sl_err("save native MH_OBJECT")
+        std.os.print("$label: $expected, $count code bytes, $nr relocations\n") ?? ()
+    }
+}
+pub fn starter_lower_main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        if (std.sys.Env.var("BLOOD_STARTER_MODE") ?? "main") == "test" { return starter_lower_test() }
+        let base = std.sys.Env.var("BLOOD_STARTER_OUT") ?? return 2u8
+        match try sl_run(base) {
+            .Ok(_) => 0u8
+            .Err(e) => { std.os.eprint("actual app lowering refused: ${e.reason}\n") ?? (); 1u8 }
+        }
+    }
+}

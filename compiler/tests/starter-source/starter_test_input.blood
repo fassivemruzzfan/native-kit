@@ -1,0 +1,95 @@
+/// Test support, separate process: the pinned Blood frontend generates and seals actual Darwin
+/// UnitInputs for the unchanged upstream scaffold and its real standard-library dependency tree.
+/// No writer, native image publisher, substitute source, or LLVM output is embedded in here.
+namespace blood.query;
+
+priv struct StarterTestProbeFault { reason: str }
+priv fn starter_test_fault(msg: str) -> StarterTestProbeFault { StarterTestProbeFault { reason: msg.clone() } }
+
+priv fn starter_capture_test_impl(root: str, store: str, dest: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { StarterTestProbeFault } {
+    let triple = "x86_64-apple-darwin"
+    let disk = blood.drive_core.system_disk()
+    let ws = (try blood.drive_core.pkg_discover(mut disk, root)).ok() ?? fail starter_test_fault("workspace")
+    let owner = (try blood.store_v2.recover_tip(store)).ok() ?? fail starter_test_fault("staged store")
+    let catalog = (try owner.admit_catalog()).ok() ?? fail starter_test_fault("admission")
+    let test_id: Option<blood_core.DefId> = .None
+    let wanted = Set.new<str>()
+    for k in blood.link.rt_roots() { let _ = wanted.insert(k.clone()) }
+    for k in blood.link.rt_print_roots() { let _ = wanted.insert(k.clone()) }
+    let seen = Set.new<str>()
+    let rt: Vec<RuntimeRoot> = []
+    for e in catalog {
+        let label = blood.declared_join(e.name.ns, e.name.label)
+        if wanted.contains(label) && seen.insert(label.clone()) { rt.push(RuntimeRoot { name: label, id: e.id }) }
+        if e.name.pkg == "demo" && e.name.ns == "demo" && blood.ingest.vis_label(e.name.label) == "greets" { test_id = .Some(e.id) }
+    }
+    let entry = test_id ?? fail starter_test_fault("demo.greets binding")
+    if rt.len() == 0u64 { fail starter_test_fault("missing real runtime") }
+    let product = member_product(entry, .Test)
+    let fence = owner.owner()
+    let domain = blood_core.DomainDigest { space: blood_core.CacheSpace { toolchain: fence.exact, format: blood_core.CACHE_FORMAT }, policy: fence.scope }
+    let req = QueryRequest {
+        cache_dir: "$dest/query", mode: .Incremental, scope: .Roots([product.clone()]), index: .Selection, workers: 1, copy_answers: false,
+        domains: StageDomains { expand: domain, contract: domain, check: domain, access: domain, emit: domain, bake: domain, instance: domain, link: domain, tests: domain },
+        ban: BanFence { space: domain.space, state: .Clean, epoch: 1 },
+    }
+    req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: triple.clone(), dev_image: true, runtime: rt }))
+    for pkg in ws.pkgs {
+        let nm = ws.names.lookup(pkg.id) ?? fail starter_test_fault("manifest package")
+        req.parameters.insert(pkg_meta_key(nm), blood_core.packed(pkg))
+    }
+    let session = (try QuerySession.check(move owner, req)).ok() ?? fail starter_test_fault("pinned check")
+    defer { session.close() }
+    if !session.is_clean() { fail starter_test_fault("unclean app source") }
+    let link = (try session.selected_link(product)).ok() ?? fail starter_test_fault("sealed link")
+    if link.request.target != triple || !(link.request.roots is .Tests { tests } && tests.len()==1 && tests[0]==as_lineage(entry))
+        || link.cases.len()!=1 || link.cases[0].test_def!=as_lineage(entry) {
+        fail starter_test_fault("selected link is not exact demo.greets")
+    }
+    let closed = (try session.closed(product)).ok() ?? fail starter_test_fault("close selected Test")
+    if closed.target!=triple || !(closed.rt_mode is .Program) || closed.const_trap is .Trapped { fail starter_test_fault("incorrect closed target, mode or constant result") }
+    let .Tests {cases,dispatch_unit}=closed.entry else {fail starter_test_fault("Program did not close with Test dispatch")}
+    if cases.len()!=1 || cases[0].lin!=as_lineage(entry) || dispatch_unit>=closed.units.len() || closed.runtime.len()==0 {fail starter_test_fault("closed case/dispatch/runtime mismatch")}
+    let case_unit=cases[0].unit_id
+    if !closed.unit_by_id.contains(case_unit){fail starter_test_fault("missing selected case body")}
+    let evidence="root=demo.greets;target=$triple;cases=1;dispatch=$dispatch_unit;runtime=${closed.runtime.len()};units=${closed.units.len()}\n"
+    std.sys.Fs.write("$dest/closed.txt",std.bytes.of_str(evidence)) ?? fail starter_test_fault("save closed dispatch facts")
+
+    let app: Vec<DevRow> = []
+    let std_count = 0u64
+    for row in link.units {
+        if row.name.pkg == "std" { std_count += 1u64 }
+        if row.name.pkg == "demo" {
+            let label = blood.ingest.vis_label(row.name.label)
+            if row.id == case_unit || label == "greet" { app.push(row.clone()) }
+        }
+    }
+    if std_count == 0u64 || app.len() != 2u64 { fail starter_test_fault("not the complete original greeting and test") }
+    let inputs = (try session.selected_inputs(product, app)).ok() ?? fail starter_test_fault("authentic input facets")
+    let done = Set.new<str>()
+    for i in 0u64..inputs.len() {
+        let row = app[i]
+        let label = if row.id==case_unit { "case" } else { blood.ingest.vis_label(row.name.label) }
+        if !done.insert(label.clone()) { fail starter_test_fault("duplicate source input") }
+        if inputs[i].target != triple || !(inputs[i].rt_mode is .Program) { fail starter_test_fault("wrong real unit target or runtime") }
+        let bytes = blood_core.packed(inputs[i])
+        if (try verify_dev_input_bytes(bytes.view_of(), row.stamp)).is_err() { fail starter_test_fault("source digest mismatch") }
+        std.sys.Fs.write("$dest/$label.uin", bytes) ?? fail starter_test_fault("save units")
+        std.sys.Fs.write("$dest/$label.row", blood_core.packed(row)) ?? fail starter_test_fault("save rows")
+    }
+    std.sys.Fs.write("$dest/selection.link", blood_core.packed(link)) ?? fail starter_test_fault("save link")
+    if !session.complete_selection() || !done.contains("greet") || !done.contains("case") { fail starter_test_fault("incomplete selection") }
+    std.os.print("two genuine x86_64-Darwin selected Test inputs, exact original case + helper; $std_count checked std units\n") ?? ()
+}
+
+pub fn starter_capture_test() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = std.sys.Env.var("BLOOD_STARTER_SOURCE") ?? return 2u8
+        let store = std.sys.Env.var("BLOOD_STARTER_STORE") ?? return 2u8
+        let dest = std.sys.Env.var("BLOOD_STARTER_OUT") ?? return 2u8
+        match try starter_capture_test_impl(root, store, dest) {
+            .Ok(_) => 0u8
+            .Err(e) => { std.os.eprint("source capture failed: ${e.reason}\n") ?? (); 1u8 }
+        }
+    }
+}

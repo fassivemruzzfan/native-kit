@@ -36,7 +36,9 @@ seals std, creates the release tarball and installs its exact bytes in a fresh
 prefix. It uses that installation for the C ABI and relocated-IR probes, the
 entire `make verify` SDK suite, exported SDK ZIP clients, direct-build cold/warm/
 patch/last-good and cache controls, selected tests, and the pinned upstream core
-compiler/ownership test selections. The final Mach-O inventory is not a claim
+compiler/ownership test selections. The compiler corpus loads the test-bearing upstream source once, then runs each suite on that exact frozen head. The current independent parser roster requires **2,544 direct declarations**: query 875, store 166, ARM/Intel Darwin backend 82, x64 backend 129, ownership 1,188, query-v2 driver 99, std core 4 and the upstream std service-wiring regression 1. Focused runs are split at file boundaries (up to 160 direct tests); only the upstream ownership run requests all reaching callers. Every required name and complete uncached observation is checked. Optional transitive foreign-OS exclusions are reported by the compiler. These are declarations whose bodies ran, not proof that OS/architecture-guarded assertions for a different platform ran on Intel.
+
+The final Mach-O inventory is not a claim
 that every future API or every platform-specific upstream test was exercised.
 
 The selected test gate requires both count-checked raw child rows and matching
@@ -80,6 +82,7 @@ For fast source-level regression checks on any OS:
 
 ```sh
 python3 -B compiler/test_intel_acceptance.py -v
+python3 -B compiler/test_sonoma_corpus.py -v
 ```
 
 For isolated native selected-test debugging with a matching installed compiler:
@@ -91,3 +94,67 @@ python3 -B compiler/qualify_selected_intel.py --blood /absolute/install/blood \
 
 Only this last, **subset** command has `--other-intel-smoke`; it cannot create a
 full 14.8.2 report. Toolchain preflights and unit tests are not release evidence.
+
+When a compiler patch intentionally changes a covered test, regenerate the reviewed
+`compiler/sonoma-corpus.json` from the complete patched source with the independent
+`blood-source-scan` built by `compiler/host-projection/build-scanner.sh`:
+`python3 -B compiler/generate_sonoma_corpus.py /path/to/patched-blood /path/to/blood-source-scan`.
+Compare the generated roster with the old one; **do not** generate expectations from
+the compiler being qualified. Neither the scanner nor its build dependencies are required on the Sonoma Mac.
+
+### Check real imports against the running OS
+
+The full qualifier builds a tiny separate Intel executable for **each recorded Apple
+provider** of the finished compiler, CLI, dylib and non-Swift client binaries in
+its inventory. It also checks the actual cold direct Program and its pinned
+provider while the extracted-compiler test still holds them, saving their hashes
+and bindings in `direct-program-imports.json`. Each executable contains only a table of non-lazy pointers and a
+loop that checks every required pointer for null. The gate rechecks the
+[Mach-O two-level binding](https://github.com/apple-oss-distributions/dyld/blob/main/doc/man/man3/dlsym.3)
+for the original provider and symbol spelling before actually starting that
+executable on 14.8.2. Linking against a newer SDK alone does not pass. No input
+product, arbitrary user path or third-party dylib is loaded by the probe; the
+only external dependencies allowed are that recorded public system provider and
+libSystem. Legitimate re-exports by the named provider are allowed.
+
+`compiler/check_sonoma_imports.py` prints a per-provider JSON report to the
+qualification log. Weak imports/weak-only loads are reported, not required.
+Local products, the Node host namespace, runtime string lookups, Objective-C
+selectors, and static-archive-only paths are outside this check; use the SDK,
+client and native execution gates for those. Source-level API-availability
+warnings are checked separately under the selected Apple SDK.
+
+### Installed compiler sanitizer modes
+
+On the exact Intel host, the full qualifier also runs the **installed** Blood
+compiler in development and release for each of `--asan`, `--tsan` and
+`--ubsan`. These are the upstream LLVM/Clang routes, not the experimental
+direct-image backend. In an isolated checkout of a small valid Blood + C +
+Objective-C package, each program must compute its expected mode-specific
+answer and its selected test must execute once, uncached, with both foreign
+frontends confirming the same instrumentation. The unoptimized Blood, C and
+Objective-C objects must carry real memory-check hooks for ASan/TSan. For UBSan,
+only the C and Objective-C objects must carry the signed-add abort handler;
+[upstream deliberately leaves Blood IR unchanged for UBSan](https://github.com/anomalyco/blood/blob/932e591be5ac93db64bb9fdc52c7ca8322485431/compiler/codegen/sanitizer.blood).
+The checks use no invalid accesses, overflow or races, and do not claim leak coverage.
+
+For every mode/profile pair the new executable must strongly link the matching
+`libclang_rt.*_osx_dynamic.dylib`. The executable itself enumerates its loaded
+dyld images. The loaded file must be the same file as the selected Clang's
+x86_64 compiler-rt dylib, not merely have the same filename. The mode report
+records the selected compiler, SDK, Xcode version when available, program and
+runtime hashes. A strict direct request must refuse without replacing the warm
+LLVM executable; incompatible combinations (two sanitizers, bootstrap IR with
+a sanitizer, VM or page-guarded tests with a sanitizer) must fail explicitly.
+[Apple documents its three sanitizer flags and the 64-bit macOS requirement for TSan](https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early).
+No Xcode libraries are copied into the release.
+
+To run just this subset on the target:
+```sh
+python3 -B compiler/check_sonoma_sanitizers.py --blood /absolute/installed/blood \
+  --report /absolute/new-compiler-sanitizers.json
+```
+A Linux x86_64 developer may exercise the clean build/test, instrumentation and
+argument controls with the separate `--linux-smoke` option and matching Linux
+Clang/compiler-rt. A Linux result never qualifies Darwin and contains no dyld
+evidence. The subset alone does not qualify the port on any OS.

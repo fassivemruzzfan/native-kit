@@ -11,8 +11,8 @@ import re
 import struct
 
 
-NAMES = ('main', 'greet')
-APP = re.compile(rb'_blood\$demo_demo\.(main|greet)\$[0-9a-f]{32}(\.entry)?\Z')
+MEMBERS = {'program': ('main', 'greet'), 'test': ('greets', 'greet')}
+APP = re.compile(rb'_blood\$demo_demo\.(main|greets|greet)\$[0-9a-f]{32}(\.entry)?\Z')
 DISPATCH = bytes.fromhex('4d031b41ffe30f0b')
 LEA, NOP = bytes.fromhex('4c8d1d'), bytes.fromhex('0f1f4000')
 
@@ -31,7 +31,8 @@ def table(data, at, count, stride):
             'out-of-bounds Mach-O table')
 
 
-def rows(data):
+def rows(data, product):
+    names = MEMBERS[product]
     require(len(data) >= 32, 'truncated Mach-O header')
     magic, cpu, subtype, kind, commands, used, flags, _ = struct.unpack_from('<8I', data)
     require((magic, cpu, subtype, kind) == (0xfeedfacf, 0x01000007, 3, 2)
@@ -87,14 +88,14 @@ def rows(data):
             disp = va
             continue
         m = APP.fullmatch(text)
-        if m is None:
+        if m is None or m[1].decode('ascii') not in names:
             continue
         require(sec == role[b'__text'][0], 'app address is not in executable code')
         key = (m[1].decode('ascii'), 'entry' if m[2] else 'body')
         require(key not in matched,'duplicate app body or entry')
         matched[key] = (va, text.decode('ascii'), off)
-    require(disp is not None and len(matched) == len(NAMES)*2,
-            'both demo.main and demo.greet must have bodies AND entries in this executable')
+    require(disp is not None and len(matched) == len(names)*2,
+            f'{product} needs local bodies and entries for {names}')
     return role, matched, disp
 
 
@@ -105,12 +106,13 @@ def in_section(role, key, addr, n):
     return off+rel
 
 
-def inspect(data):
-    role, matched, dispatcher = rows(data)
+def inspect(data, product='program'):
+    role, matched, dispatcher = rows(data, product)
+    names = MEMBERS[product]
     dq = in_section(role,b'__text',dispatcher,8)
-    require(data[dq:dq+8] == DISPATCH,'not the Intel Program dispatcher')
+    require(data[dq:dq+8] == DISPATCH,'not the local Intel slot dispatcher')
     out, private = {}, {}
-    for label in NAMES:
+    for label in names:
         ent, ename, eq = matched[label,'entry']
         body, name, bq = matched[label,'body']
         require(ename == name+'.entry' and len({ent,body,dispatcher}) == 3,
@@ -118,7 +120,7 @@ def inspect(data):
         ep = in_section(role,b'__text',ent,16)
         bp = in_section(role,b'__text',body,2)
         require(data[ep:ep+3] == LEA and data[ep+7] == 0xe9 and data[ep+12:ep+16] == NOP,
-                'not an immutable Intel Program entry')
+                'not an immutable Intel entry')
         cell = ent + 7 + struct.unpack_from('<i',data,ep+3)[0]
         dest = ent + 12 + struct.unpack_from('<i',data,ep+8)[0]
         require(cell % 8 == 0 and dest == dispatcher,'entry did not select the common dispatcher')
@@ -130,22 +132,22 @@ def inspect(data):
         out[label] = dict(name=name,entry=ent,cell=cell,body=body)
         private[label] = dict(entry_file=ep,cell_file=cp,body_row=bq,entry_row=eq)
     require(len({v[k] for v in out.values() for k in ('entry','body')}) == 4 and
-            out['main']['cell'] != out['greet']['cell'], 'app members share an entry, body or cell')
+            len({v['cell'] for v in out.values()}) == len(names), 'app members share an entry, body or cell')
     return out, private
 
 
-def negative_controls(original, paths):
+def negative_controls(original, paths, product='program'):
     rejects = []
     def must_reject(label, where, edit):
         bad = bytearray(original)
         bad[where:where+len(edit)] = edit
         try:
-            inspect(bad)
+            inspect(bad,product)
         except Refusal:
             rejects.append(label)
             return
         raise Refusal('negative control passed: '+label)
-    for key in NAMES:
+    for key in MEMBERS[product]:
         p = paths[key]
         must_reject(key+' provider-only',p['body_row']+4,b'\x01')  # N_UNDF | N_EXT
         must_reject(key+' other section',p['entry_row']+5,b'\x00')
@@ -158,10 +160,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('image',type=Path)
     ap.add_argument('--controls',action='store_true')
+    ap.add_argument('--role',choices=tuple(MEMBERS),default='program',
+                    help='program requires demo.main and greet; test requires demo.greets and greet')
     args = ap.parse_args()
     data = args.image.read_bytes()
-    app, paths = inspect(data)
-    print(json.dumps(dict(app=app, rejected=negative_controls(data,paths) if args.controls else []),
+    app, paths = inspect(data,args.role)
+    print(json.dumps(dict(app=app, rejected=negative_controls(data,paths,args.role) if args.controls else []),
                      sort_keys=True))
 if __name__ == '__main__':
     try:

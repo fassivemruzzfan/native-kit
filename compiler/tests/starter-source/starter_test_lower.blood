@@ -1,0 +1,63 @@
+/// Process 2. No QuerySession or frontend is linked; consume output from the pinned source
+/// producer only after verifying its authentic LinkInputs, source rows and canonical digest.
+namespace blood.emit;
+
+priv struct StarterTestLowerFault { reason: str }
+priv fn stl_err(msg: str) -> StarterTestLowerFault { StarterTestLowerFault { reason: msg.clone() } }
+
+priv fn stl_read(path:str)->Vec<u8> needs { std.sys.Fs } fails { StarterTestLowerFault } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,67108864u64) ?? fail stl_err("missing or unreadable $path")
+    bytes.into_vec()
+}
+
+priv fn stl_run(base:str) needs { std.sys.Fs, std.os.Libc } fails { StarterTestLowerFault } {
+    let link_bytes = stl_read("$base/selection.link")?
+    let link = blood_core.unpacked<blood.query.LinkInputs>(link_bytes.view_of()) ?? fail stl_err("link schema mismatch")
+    let .Tests { tests } = link.request.roots else { fail stl_err("not a selected Test") }
+    if tests.len()!=1 || link.cases.len()!=1 || link.cases[0].test_def!=tests[0] {fail stl_err("not the original singleton case")}
+    let entry=tests[0]
+    if link.request.target != "x86_64-apple-darwin" { fail stl_err("cross-target selection mismatch") }
+    let pool = GluePool {}
+    let seen = Set.new<str>()
+    for label in ["case","greet"] {
+        let row = blood_core.unpacked<blood.query.DevRow>(stl_read("$base/$label.row")?.view_of()) ?? fail stl_err("row schema mismatch")
+        let expect = if label=="case" {"greets"} else {"greet"}
+        if row.name.ns!="demo" || row.name.pkg!="demo" || blood.ingest.vis_label(row.name.label)!=expect {fail stl_err("wrong original Test or dependency")}
+        if label == "case" && blood.query.as_lineage(row.key.id) != entry { fail stl_err("case is not the requested test root") }
+        let matching = 0u64
+        for selected in link.units {
+            if selected.memo == row.memo && selected.id == row.id && selected.stamp == row.stamp && selected.key == row.key && selected.name == row.name { matching += 1u64 }
+        }
+        if matching != 1u64 { fail stl_err("app row not uniquely named by the real sealed link") }
+        let raw = stl_read("$base/$label.uin")?
+        let uin = blood_core.unpacked<compiler.UnitInput>(raw.view_of()) ?? fail stl_err("unit schema mismatch")
+        if blood.digest("b2.query.dev-unit.v1",raw.view_of()) != row.stamp || blood_core.packed(uin) != raw || uin.target != link.request.target || !(uin.rt_mode is .Program) { fail stl_err("source unit or target stamp mismatch") }
+        let expected = "_${compiler.sym_ident(compiler.unit_sym_text(uin.self_sym.fn_sym))}"
+        let lowered = try dev_lower_input(move uin,row.owner,row.process,mut pool,mut seen)
+        let out = match move lowered {
+            .Ok(result) => move result
+            .Err(EmitFault.BodyGap { item, reason }) => fail stl_err("$item: $reason")
+            .Err(_) => fail stl_err("unexpected verifier failure")
+        }
+        let obj = match move out {
+            .Ok((obj,_,_)) => move obj
+            .Err(gap) => fail stl_err("$label native lowering declined: ${gap.reason}")
+        }
+        if !(obj.target is .X86_64) || obj.symbols.len() == 0u64 || obj.symbols[0].name != expected || obj.text.len() < 2u64 { fail stl_err("wrong projected app symbol") }
+        let count = obj.text.len()
+        let nr = obj.relocs.len()
+        std.sys.Fs.write("$base/$label.objpack",blood_core.packed(obj)) ?? fail stl_err("save native ObjImage")
+        let bytes = (try compiler.macho64_object_bytes(obj)).ok() ?? fail stl_err("Mach-O writer declined true source unit")
+        std.sys.Fs.write("$base/$label.o",bytes) ?? fail stl_err("save native MH_OBJECT")
+        std.os.print("$label: $expected, $count code bytes, $nr relocations\n") ?? ()
+    }
+}
+pub fn starter_lower_test() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = std.sys.Env.var("BLOOD_STARTER_OUT") ?? return 2u8
+        match try stl_run(base) {
+            .Ok(_) => 0u8
+            .Err(e) => { std.os.eprint("actual app lowering refused: ${e.reason}\n") ?? (); 1u8 }
+        }
+    }
+}
