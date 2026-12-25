@@ -72,6 +72,19 @@ bash compiler/bootstrap.sh emit-linux /tmp/blood-linux-stage
 bash compiler/bootstrap.sh link-ir /path/to/blood-x86_64-ir.tar.gz /tmp/blood-linked
 ```
 
+**Standalone LLVM IR bundles.** Run `sh ./bootstrap.sh` inside a trusted
+`blood build --emit-ir` export. For a macOS target on a real Mac, newly emitted
+scripts keep a nonempty `SDKROOT` or ask the active Xcode/Command Line Tools
+for its macOS SDK before compiling. This also works when `CC` names the
+absolute Xcode clang executable. On a non-Mac cross host the script never
+invokes `xcrun`; provide your cross toolchain and SDK as usual. The SDK path is
+not the deployment version or evidence that a program ran on macOS 14.8.2.
+For older already-exported bundles, on the Mac use:
+
+```sh
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" CC="$(xcrun --find clang)" sh ./bootstrap.sh
+```
+
 On the Intel Mac, with Xcode/CLT, Python 3.8+, Git and jq, set the path below to the transferred seed archive (from
 cross-arm or link-ir). Keep its SHA256SUMS.txt in the same directory. Only use archives whose producer
 you trust; they include executable compiler code.

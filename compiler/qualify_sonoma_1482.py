@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Qualify exactly one native-kit commit on Intel macOS 14.8.2, starting from a matching trusted transfer."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+from intel_acceptance import GateError, TARGET, read_host, require
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for b in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def compiler_suite_result(doc):
+    ints = ["picked", "executed", "passed", "failed", "refused", "cached", "skipped"]
+    require(all(type(doc.get(k)) is int for k in ints), "incomplete compiler test counts")
+    require(doc.get("ok") is True and doc.get("route") == "query-v2" and doc.get("target") == TARGET
+            and doc.get("exit_code") == 0 and doc["passed"] == doc["executed"] == doc["picked"] > 0
+            and doc["failed"] == doc["refused"] == doc["cached"] == 0,
+            "upstream core suite had failures/refusals/cache hits or executed no tests")
+    return {k: doc[k] for k in ints}
+
+
+def qualify(transfer, out, host):
+    repo = Path(__file__).resolve().parents[1]
+    require(transfer.is_file() and transfer.name in ("blood-x86_64-ir.tar.gz", "blood-x86_64.tar.gz"),
+            "expected a trusted matched bootstrap transfer with its original filename")
+    require((transfer.parent/"SHA256SUMS.txt").is_file(), "transfer SHA256SUMS.txt missing")
+    require(repo not in out.parents and repo != out, "use a new work directory outside the native-kit checkout")
+    required_tools = ["bash", "git", "make", "clang", "jq", "node", "rustc", "swift", "ffmpeg", "ffprobe", "python3"]
+    resolved = {cmd: shutil.which(cmd) for cmd in required_tools}
+    require(all(resolved.values()), "prerequisites not on PATH: " + ", ".join(k for k, v in resolved.items() if not v))
+    # Allow only tool locations and proxy settings, not inherited compiler/make/Python directives,
+    # git credentials or developer caches. Rust's preinstalled toolchain can live under the
+    # caller's home, so keep its discovery paths but give tests a fresh HOME and TMPDIR.
+    inherited = ("PATH", "USER", "LOGNAME", "DEVELOPER_DIR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                 "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+    env = {k: os.environ[k] for k in inherited if k in os.environ}
+    home = Path.home()
+    env.update(HOME=str(out/"home"), TMPDIR=str(out/"tmp"), LC_ALL="C", PYTHONDONTWRITEBYTECODE="1",
+               PYTHONNOUSERSITE="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+               GIT_TERMINAL_PROMPT="0", BLOOD_THREADS="1", BLOOD_JOBS="1", BLOOD_CPU="generic",
+               BLOOD_NO_VERDICT_CACHE="1", COPYFILE_DISABLE="1", MACOSX_DEPLOYMENT_TARGET="14.0",
+               RUSTC=resolved["rustc"], RUSTUP_HOME=os.getenv("RUSTUP_HOME", str(home/".rustup")),
+               CARGO_HOME=os.getenv("CARGO_HOME", str(home/".cargo")))
+    out.mkdir(mode=0o700)   # No existing work/receipts may be reused, including on a retry.
+    for p in (out/"logs", out/"home", out/"tmp"):
+        p.mkdir(mode=0o700)
+    logs = out/"logs"
+    rev = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], env=env, text=True).strip()
+    require(re.fullmatch(r"[0-9a-f]{40}", rev), "invalid source commit")
+    kit = out/"kit"; start = now()
+    ledger = []
+    def stage(label, cmd, *, cwd=None, extra=None, json_out=False):
+        directory = logs/label; directory.mkdir(mode=0o700)
+        print(f"[{now()}] {label}; log: {directory}", flush=True)
+        with (directory/"stdout").open("xb") as stdout, (directory/"stderr").open("xb") as stderr:
+            rc = subprocess.run([str(x) for x in cmd], cwd=cwd or out, env=dict(env, **(extra or {})),
+                                stdout=stdout, stderr=stderr).returncode
+        (directory/"exit-code").write_text(str(rc) + "\n")
+        require(rc == 0, f"{label} failed with exit {rc}; {directory}; no qualification issued")
+        ledger.append(dict(stage=label, ended_at=now(), stdout=sha256(directory/"stdout"), stderr=sha256(directory/"stderr")))
+        if json_out:
+            with (directory/"stdout").open() as f:
+                return json.load(f)
+    stage("clone-committed-source", ["git", "clone", "--no-hardlinks", "--no-checkout", repo, kit])
+    stage("pin-fork-commit", ["git", "-C", kit, "checkout", "--detach", rev])
+    here = kit/"compiler"
+    # The orchestrator itself must be the committed one, not a modified wrapper claiming HEAD.
+    for script in ("qualify_sonoma_1482.py", "qualify_selected_intel.py", "intel_acceptance.py"):
+        require((here/script).read_bytes() == (repo/"compiler"/script).read_bytes(), f"uncommitted gate: {script}")
+    stage("preflight-xcode", ["/usr/bin/xcrun", "clang", "--version"])
+    stage("preflight-sdk", ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"])
+    for tool in ("node", "rustc", "swift", "ffmpeg", "ffprobe"):
+        stage("preflight-" + tool, [resolved[tool], "-version" if tool.startswith("ff") or tool=="swift" else "--version"])
+    stage("sdk-toolchain-functional-probes", [sys.executable, "-B", here/"check_sonoma_toolchain.py",
+                                             "--report", out/"toolchain-probes.json"])
+    require((out/"toolchain-probes.json").is_file(), "functional toolchain probe receipt missing")
+    seed = transfer
+    if transfer.name == "blood-x86_64-ir.tar.gz":
+        stage("link-ir-on-sonoma", ["bash", here/"bootstrap.sh", "link-ir", transfer, out/"linked"])
+        seed = out/"linked/transfer/blood-x86_64.tar.gz"
+    build = out/"self-host"
+    stage("native-self-host-seal-and-regressions", ["bash", here/"bootstrap.sh", "native", seed, build])
+    built = build/"install"
+    version = stage("identify-compiler", [built/"blood", "--json", "--version"], json_out=True).get("version")
+    require(isinstance(version, str) and re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version), "invalid compiler version")
+    release = out/"release"; release.mkdir()
+    tar = release/f"blood-{version}-macos-x86_64.tar.gz"
+    stage("archive-self-built-compiler", ["/usr/bin/tar", "--format=pax", "--uid", "0", "--gid", "0", "--uname", "root",
+          "--gname", "wheel", "--numeric-owner", "--no-xattrs", "-C", built, "-czf", tar,
+          "blood", "blood-dev", "std-store", "share", "LICENSE", "README.md", "UNICODE-LICENSE.txt",
+          "THIRD-PARTY-NOTICES.md", "UPSTREAM_REV"])
+    installed = out/"installed"; blood = installed/"blood"
+    stage("install-exact-compiler-archive", [sys.executable, "-B", here/"install-intel.py", tar, installed])
+    require(sha256(built/"blood") == sha256(blood) and sha256(built/"blood-dev") == sha256(installed/"blood-dev"),
+            "installed compiler differs from the packaged native self-build")
+    env.update(BLOOD=str(blood), BLOOD_STD_STORE=str(installed/"std-store"), PATH=str(installed)+os.pathsep+env["PATH"])
+    stage("installed-native-compiler-abi", ["bash", here/"test-native-abi.sh"])
+    clang = subprocess.check_output(["/usr/bin/xcrun", "--find", "clang"], env=env, text=True).strip()
+    stage("relocate-and-execute-sdk-ir", [sys.executable, "-B", here/"test-portable-ir.py", "--blood", blood,
+                                         "--clang", clang, "--kit", kit, "--native-execute"])
+    stage("complete-native-sdk-make-verify", ["make", "verify", f"BLOOD={blood}", f"RUSTC={env['RUSTC']}"], cwd=kit)
+    paths = ["build/bnk","build/libbnk.dylib","build/bnk.node","build/abi","build/embed","build/background",
+             "dist/BloodNativeKit/CBloodNativeKit.xcframework/macos-x86_64/libCBloodNativeKit.a"]
+    stage("sdk-mach-o-deployment", ["bash", here/"verify-macho.sh", *paths], cwd=kit)
+    stage("compiler-and-sdk-final-import-inventory", [sys.executable, "-B", here/"audit_sonoma.py", "--inspect",
+                                                     blood, installed/"blood-dev", *paths], cwd=kit)
+    sdk = kit/"dist/BloodNativeKit-macos-x86_64.zip"
+    stage("final-sdk-checksum", ["/usr/bin/shasum", "-a", "256", "-c", sdk.name+".sha256"], cwd=sdk.parent)
+    shutil.copyfile(sdk, release/sdk.name)
+    require(sha256(sdk) == sha256(release/sdk.name), "published SDK archive bytes differ from tested archive")
+    stage("extracted-sdk-clients", [sys.executable, "-B", kit/"tests/sdk.py", release/sdk.name])
+    # This re-extracts the exact archive outside its checkout and exercises packaged std, TOML,
+    # PGO, ThinLTO, LLVM refusal/cache isolation, direct cold/warm/patch/last-good, provider and worker gates.
+    stage("extracted-compiler-build-and-dev-modes", ["bash", here/"verify-compiler-package.sh", tar, build/"source"])
+    stage("selected-test-parity", [sys.executable, "-B", here/"qualify_selected_intel.py",
+                                   "--blood", blood, "--evidence", out/"selected-tests"])
+    # Mirror the pinned upstream compiler CI's core and ownership gates. Native SDK application
+    # tests above are not a substitute for testing the packaged compiler against its own source.
+    src = build/"source"
+    files = set()
+    for subtree in ("compiler/query", "compiler/store_v2", "compiler/dev_arm64", "compiler/dev_x64", "compiler/own"):
+        found = [p.relative_to(src).as_posix() for p in (src/subtree).rglob("*.blood") if
+                 p.name.endswith(("_tests.blood", "_test.blood", "_spec.blood")) or p.name == "tests.blood"
+                 or "tests" in p.relative_to(src/subtree).parts[:-1]]
+        require(found, f"upstream compiler corpus missing: {subtree}")
+        files.update(found)
+    files.update(("compiler/drive/query_v2_tests.blood", "compiler/own/strict_tests.blood", "std/core_tests.blood"))
+    require(all((src/p).is_file() for p in files), "upstream compiler focus split no longer matches this pin")
+    (logs/"upstream-core-files.txt").write_text("\n".join(sorted(files)) + "\n")
+    core = stage("upstream-compiler-core-and-ownership",
+                 [blood, "--db", out/"upstream-core-db", "--json", "test", "--all-reaching", *sorted(files)],
+                 cwd=src, extra={"BLOOD_TEST_TIMEOUT_MS": "120000"}, json_out=True)
+    counts = compiler_suite_result(core)
+    # Bind the final report to its exact host, fork+patch source, input, binaries, outputs and logs.
+    # It is an execution log, not a signed third-party attestation; earlier stages never write it.
+    require(read_host() == host, "host identity changed during qualification")
+    source = installed/"share/native-kit/compiler-source.json"
+    # Cover the per-invocation raw/runner rows, semantic JSON, statuses and stderr, not just
+    # the parent process that read them. The private database and temporary compiler paths
+    # aren't independent witnesses and don't belong in the portable report.
+    evidence = out/"selected-tests"
+    inner = {}
+    for d in sorted(evidence.iterdir()):
+        if not d.is_dir() or d.name in ("workspace", "home"):
+            continue
+        for f in sorted(d.iterdir()):
+            if f.is_file() and not f.is_symlink():
+                inner[f.relative_to(evidence).as_posix()] = sha256(f)
+    require(inner and "resident-assertion-once/children.tsv" in inner and
+            "real-resident-cohort/backend.runner" in inner and "tape-replay-fails/stdout" in inner,
+            "selected-test evidence missing before final publication")
+    report = dict(format="native-kit-sonoma-14.8.2-qualification-v1", started=start, ended=now(), host=host,
+                  fork_commit=rev, compiler_source=json.loads(source.read_text()), compiler_version=version,
+                  upstream_core_counts=counts, input={"name": transfer.name, "sha256": sha256(transfer)},
+                  artifacts={p.name: sha256(p) for p in (tar, release/sdk.name)}, stages=ledger,
+                  selected_witness_sha256=inner, toolchain_probe_sha256=sha256(out/"toolchain-probes.json"),
+                  direct_policy="BLOOD_EXPERIMENTAL_MACX64_DIRECT=1; explicit acceptance only")
+    (release/"SHA256SUMS.txt").write_text("".join(f"{v}  {k}\n" for k,v in report["artifacts"].items()))
+    # Incomplete/killed writes cannot leave a final success file.
+    pending = out/".qualification.pending"
+    pending.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n"); pending.rename(out/"qualification.json")
+    print(f"Qualified {rev} on Intel macOS {host['version']} ({host['build']}); {out/'qualification.json'}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--check-host", action="store_true", help="OS/CPU check only; never produces a qualification report")
+    p.add_argument("transfer", type=Path, nargs="?"); p.add_argument("work", type=Path, nargs="?")
+    a = p.parse_args()
+    if a.check_host:
+        if a.transfer or a.work:
+            p.error("--check-host takes no paths")
+        print(json.dumps(read_host(), indent=2)); print("Host check only, no compiler or SDK tests run."); return
+    if not a.transfer or not a.work:
+        p.error("provide a trusted transfer archive and a new, outside-checkout work directory")
+    # Refuse a wrong native OS before opening the archive, creating directories, or running builds.
+    host = read_host()
+    qualify(a.transfer.resolve(), a.work.resolve(), host)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (GateError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"Sonoma qualification stopped: {exc}")

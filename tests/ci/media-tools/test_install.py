@@ -22,6 +22,17 @@ class LockTests(unittest.TestCase):
         self.assertTrue(any(s.startswith("osx-64/x265-") for s, _ in rows))
         self.assertEqual(len({s.rsplit("/", 1)[-1].replace("%21","!") for s, _ in rows}), len(rows))
 
+    def test_local_bin_dir_file_preserves_spaces_and_never_overwrites(self):
+        with tempfile.TemporaryDirectory(prefix="media tools ") as tmp:
+            root = Path(tmp)
+            dest, wrappers = root / "tool path", root / "test-bin"
+            wrappers.mkdir()
+            install.write_bin_dir(dest, wrappers)
+            self.assertEqual(dest.read_text(), str(wrappers.resolve()) + "\n")
+            with self.assertRaises(FileExistsError):
+                install.write_bin_dir(dest, root)
+            self.assertEqual(dest.read_text(), str(wrappers.resolve()) + "\n")
+
     def test_bad_arch_origin_hash_and_duplicates(self):
         row = install.BASE + "osx-64/ffmpeg-1-a.conda#" + "f" * 64
         with tempfile.TemporaryDirectory() as tmp:

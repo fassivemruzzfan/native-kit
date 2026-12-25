@@ -1,0 +1,73 @@
+# Qualifying Intel macOS 14.8.2
+
+**No runtime pass is implied by this file.** A compiler built with
+`MACOSX_DEPLOYMENT_TARGET=14.0`, a Linux cross build, a translated process, and a
+green hosted Intel 15/26 job do not prove this target. The final gate requires
+macOS **14.8.2 (23J126)**, a native x86_64 process, GenuineIntel and no reported
+hypervisor. The [historical Intel image manifest](https://github.com/actions/runner-images/releases/tag/macos-14%2F20251125.0031)
+records the same product/build. These are local OS identity checks, not hardware
+attestation. No self-hosted runner, persistent credentials, OS reinstall, release
+publication, or user data collection is required by the gate.
+
+On that Mac use a full checkout of the commit you want to test. Install the
+working build/test prerequisites before starting: Apple developer tools with
+Clang/Swift and a macOS SDK, Python 3, Git, Bash, make, jq, Node with executable
+TypeScript support and its N-API headers, Rust, FFmpeg and ffprobe (including
+libx264). Use a logged-in graphical session: the unmodified native-kit SDK
+exercises AppKit/WebKit as well as media, not just command-line linking.
+The source build is substantial; allow ample local RAM, disk and time. No
+sudo, paid CI or automatic package installation is performed by these commands.
+
+```sh
+# Checks host identity ONLY, does not run the port or produce a success receipt.
+python3 -B compiler/qualify_sonoma_1482.py --check-host
+
+# Use a trusted transfer for this exact checkout/patch queue, from bootstrap.sh
+# emit-linux (IR) or cross-arm (Intel seed). Keep its SHA256SUMS.txt adjacent.
+# Use a NEW path OUTSIDE this checkout for each full run.
+python3 -B compiler/qualify_sonoma_1482.py \
+  /absolute/transfer/blood-x86_64-ir.tar.gz /absolute/work/native-kit-14.8.2-run-1
+```
+
+The command clones the local committed revision into fresh work; it does not ship
+uncommitted changes. It verifies the transfer via the existing bootstrap checks,
+links IR when necessary, self-hosts the complete pinned compiler on this Mac,
+seals std, creates the release tarball and installs its exact bytes in a fresh
+prefix. It uses that installation for the C ABI and relocated-IR probes, the
+entire `make verify` SDK suite, exported SDK ZIP clients, direct-build cold/warm/
+patch/last-good and cache controls, selected tests, and the pinned upstream core
+compiler/ownership test selections. The final Mach-O inventory is not a claim
+that every future API or every platform-specific upstream test was exercised.
+
+The selected test gate requires both count-checked raw child rows and matching
+Intel runner metrics. It covers a real resident assertion failure (exactly one
+execution), signed-exec, host effects and explicit host-JIT refusal, an uncaptured
+two-member worker group, and distinct native seeds 7/8/9. Upstream's **ordinary
+non-prop** `std.Tape` is VM-only: it must run there, reproduce a genuine failure
+via its replay token and refuse forced native. This VM result never counts as a
+JIT success. Direct backend selection remains explicitly experimental unless
+separately enabled and tested for public use.
+
+Only after **every** mandatory stage passes does the runner write
+`WORK/qualification.json` with host build, fork/patch identity, completed stages,
+upstream test counts, and hashes for the tested archives/logs/selected evidence.
+Archives are in `WORK/release/` and per-stage diagnostics in `WORK/logs/`.
+On failure the work and first failed stage are retained, but there is no final
+qualification report. Nothing is automatically uploaded. Full logs may contain
+local paths; inspect them before sharing.
+
+For fast source-level regression checks on any OS:
+
+```sh
+python3 -B compiler/test_intel_acceptance.py -v
+```
+
+For isolated native selected-test debugging with a matching installed compiler:
+
+```sh
+python3 -B compiler/qualify_selected_intel.py --blood /absolute/install/blood \
+  --evidence /absolute/new-evidence
+```
+
+Only this last, **subset** command has `--other-intel-smoke`; it cannot create a
+full 14.8.2 report. Toolchain preflights and unit tests are not release evidence.

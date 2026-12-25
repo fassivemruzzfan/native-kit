@@ -215,6 +215,7 @@ case "$1" in
             "compiler/emit/native_dev_tests.blood|Intel Darwin backend is an internal typed target" \
             "compiler/emit/dev/intel_index_tests.blood|Intel Mach-O stream ABI isolates" \
             "compiler/emit/dev/intel_index_tests.blood|Intel Mach-O atomic receipt rejects" \
+            "compiler/emit/emit_ir_macos_bundle_tests.blood|standalone macOS bundles select the native SDK" \
             "compiler/emit/dev_incremental_tests.blood|dev_lower_input and dev_stage_units inline leaves, record deps, and fail closed" \
             "compiler/comptime/wx_tests.blood|Darwin native comptime selects" \
             "compiler/comptime/wire_tests.blood|tagged cell frees its owned fields once and retry fails closed NullPointer" \
