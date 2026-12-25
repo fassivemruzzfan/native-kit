@@ -1,0 +1,79 @@
+/// Narrow fixture: same publisher, private-snapshot converter, signature parser
+/// and worker as production. Linux does not pretend to launch a Darwin child.
+namespace blood.dev_arm64;
+pub fn check_selected_role(root: str, dir: str) -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        try {
+            for selected in [false,true] { for iso in [false,true] { for plain in [false,true] { for off in [false,true] { for strict in [false,true] {
+                let got = blood.runner.intel_test_resident_policy(selected,iso,plain,off,strict)
+                let available = iso && plain && !off
+                if !selected || (strict && !available) { if !(got is .Err(_)) { return 58u8 } }
+                else if got != .Ok(available) { return 59u8 }
+            } } } } }
+            let p = Provisioned { dir: root.clone(), exports: ["blood_dev_run"] }
+            let provider = runtime_digest("$root/$DEV_DYLIB")?
+            let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+            let src = "$dir/cold.macho"
+            let (inner,_) = materialize(intel_test_objects(),p,src,.Intel)?
+            let st = std.sys.Fs.lstat(src)?
+            inner.inode = st.inode; inner.modified = st.modified.ns
+            let prog = IntelMachImage { inner }
+            if prog.selected_ready() || !prog.receipt_ready() || (try selected_intel_jit(prog)).is_ok() { return 61u8 }
+            if (try freeze_selected_intel(prog,src,1,provider)).is_ok() { return 62u8 }
+            let dest = "$dir/only-this-test"
+            if (try freeze_selected_intel(prog,dest,0,provider)).is_ok() { return 71u8 }
+            if (try freeze_selected_intel(prog,dest,3,wrong)).is_ok() { return 73u8 }
+            let frozen = freeze_selected_intel(prog,dest,3,provider)?
+            if !frozen.selected_ready() || frozen.selected_count()!=3 || frozen.receipt_ready() || frozen.inode()==prog.inode() { return 63u8 }
+            if (try snapshot_intel(frozen,"$dir/invalid-copy")).is_ok() { return 64u8 }
+            let rx = selected_intel_jit(frozen)?
+            if rx.provider!=provider || rx.image.path!=dest || rx.image.digest!=runtime_digest(src)? || (try freeze_selected_intel(prog,dest,3,provider)).is_ok() { return 65u8 }
+            let perm = std.sys.stat_mode(std.os.lstat(dest)?).to_u32() & 0o7777u32
+            if perm!=0o500u32 { return 72u8 }
+            if std.os.macos() {
+                let c=std.sys.command(dest); c.cwd="/"; c.args=["cold"]; c.env=.Some(["INTEL_CASE=one"]); c.timeout_ns=2_000_000_000u64
+                match run_frozen_intel_resident(rx,[c.clone()],1) {
+                    .Ran(reply)=>if reply.pid==0 || reply.outputs.len()!=1 || reply.outputs[0].status!=.Code(0) || reply.outputs[0].stdout!=[41u8,0u8,255u8]{return 81u8},
+                    .Declined(why)=>{std.sys.Stdio.eprintln(why);return 82u8},
+                    .Failed(e)=>{std.sys.Stdio.eprintln(blood.dev.fault_text(e));return 83u8},
+                }
+                let stale=IntelFrozenTestReceipt{image:rx.image.clone(),provider:wrong.clone()}
+                if !(run_selected_intel_exec(stale,[c.clone()],1,false) is .Declined("Intel selected provider changed")) { return 75u8 }
+                if !(run_frozen_intel_resident(stale,[c.clone()],1) is .Declined("invalid IR: frozen Intel Test provider changed")) { return 76u8 }
+                if !(run_selected_intel_exec(rx,[c.clone()],1,true) is .Declined("a signed executable is not an Intel JIT")) { return 66u8 }
+                match run_selected_intel_exec(rx,[c],1,false) {
+                    .Ran(out)=>if out.len()!=1 || out[0].status!=.Code(0) || out[0].stdout!=[41u8,0u8,255u8] { return 67u8 },
+                    .Declined(s)|.Failed(s)=>{std.sys.Stdio.eprintln(s);return 68u8},
+                }
+            }
+            // Both artifacts are legitimate ordinary builds of this same harmless
+            // fixture. The new receipt agrees with the replacement bytes, but an
+            // already frozen Test must still refuse to switch providers beneath it.
+            let other=std.sys.Fs.read_regular_bounded_nofollow("$dir/alternate-provider",blood.dev.INTEL_SNAPSHOT_LIMIT)?
+            let newer=std.enc.hex_32(std.hash.blake3(other.view_of()))
+            if newer==provider {return 77u8}
+            std.sys.Fs.write_atomic("$root/$DEV_DYLIB",other.view_of())?
+            let pd=blood.dev.open_private_dir(root)?
+            defer std.os.DirFd.close_quiet(move pd)
+            let lib=blood.dev.open_regular_at(pd,DEV_DYLIB,true)?
+            defer std.os.close_quiet(move lib)
+            std.os.fchmod(lib.borrow().raw_fd(),0o500u32)?
+            write_packet("$root/receipt",ProviderReceipt{hash:"c0ffee",digest:newer.clone(),exports:["blood_dev_run"]})?
+            let rep=pin_provider_dir_for_dlopen(root)?
+            defer close_pinned_provider(move rep)
+            if !pinned_test_provider_matches(rep,newer,std.os.macos()) || pinned_test_provider_matches(rep,rx.provider,false) {return 78u8}
+            if std.os.macos() {
+                let c=std.sys.command(dest); c.cwd="/"; c.args=["cold"];c.env=.Some(["INTEL_CASE=two"]);c.timeout_ns=2_000_000_000u64
+                if !(run_selected_intel_exec(rx,[c.clone()],1,false) is .Declined("Intel selected provider changed")) {return 79u8}
+                match run_frozen_intel_resident(rx,[c],1) {
+                    .Declined(why)=>if why!="invalid IR: frozen Intel Test provider changed" && why!="invalid IR: ineligible Intel JIT request or stale provider" {std.sys.Stdio.eprintln(why);return 80u8},
+                    _=>return 80u8,
+                }
+            }
+            let warm=std.sys.Fs.read_regular_bounded_nofollow("$dir/warm.macho",blood.dev.INTEL_SNAPSHOT_LIMIT)?
+            std.sys.Fs.write_atomic(dest,warm.view_of())?
+            if (try selected_intel_jit(frozen)).is_ok() { return 69u8 }
+            0u8
+        } catch { _=>70u8 }
+    }
+}

@@ -51,6 +51,8 @@ def qualify(transfer, out, host):
     inherited = ("PATH", "USER", "LOGNAME", "DEVELOPER_DIR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                  "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy")
     env = {k: os.environ[k] for k in inherited if k in os.environ}
+    if os.environ.get("NODE_INCLUDE"):
+        env["NODE_INCLUDE"] = str(Path(os.environ["NODE_INCLUDE"]).expanduser().resolve())
     home = Path.home()
     env.update(HOME=str(out/"home"), TMPDIR=str(out/"tmp"), LC_ALL="C", PYTHONDONTWRITEBYTECODE="1",
                PYTHONNOUSERSITE="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
@@ -86,6 +88,9 @@ def qualify(transfer, out, host):
         require((here/script).read_bytes() == (repo/"compiler"/script).read_bytes(), f"uncommitted gate: {script}")
     stage("preflight-xcode", ["/usr/bin/xcrun", "clang", "--version"])
     stage("preflight-sdk", ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"])
+    sdkroot = Path((logs/"preflight-sdk/stdout").read_text().strip())
+    require(sdkroot.is_absolute() and (sdkroot/"usr/lib/libSystem.tbd").is_file(), "invalid selected macOS SDK")
+    env["SDKROOT"] = str(sdkroot)
     for tool in ("node", "rustc", "swift", "ffmpeg", "ffprobe"):
         stage("preflight-" + tool, [resolved[tool], "-version" if tool.startswith("ff") or tool=="swift" else "--version"])
     stage("sdk-toolchain-functional-probes", [sys.executable, "-B", here/"check_sonoma_toolchain.py",
@@ -106,6 +111,9 @@ def qualify(transfer, out, host):
           "--gname", "wheel", "--numeric-owner", "--no-xattrs", "-C", built, "-czf", tar,
           "blood", "blood-dev", "std-store", "share", "LICENSE", "README.md", "UNICODE-LICENSE.txt",
           "THIRD-PARTY-NOTICES.md", "UPSTREAM_REV"])
+    # The installer and later archive round-trip both require the checksum now,
+    # not only after final qualification. This hashes the exact just-built tar.
+    (release/"SHA256SUMS.txt").write_text(f"{sha256(tar)}  {tar.name}\n")
     installed = out/"installed"; blood = installed/"blood"
     stage("install-exact-compiler-archive", [sys.executable, "-B", here/"install-intel.py", tar, installed])
     require(sha256(built/"blood") == sha256(blood) and sha256(built/"blood-dev") == sha256(installed/"blood-dev"),
@@ -129,6 +137,7 @@ def qualify(transfer, out, host):
     # This re-extracts the exact archive outside its checkout and exercises packaged std, TOML,
     # PGO, ThinLTO, LLVM refusal/cache isolation, direct cold/warm/patch/last-good, provider and worker gates.
     stage("extracted-compiler-build-and-dev-modes", ["bash", here/"verify-compiler-package.sh", tar, build/"source"])
+    stage("selected-role-provider-replacement", [sys.executable, "-B", here/"tests/dev-selected-intel-driver/test.py", build/"source", blood])
     stage("selected-test-parity", [sys.executable, "-B", here/"qualify_selected_intel.py",
                                    "--blood", blood, "--evidence", out/"selected-tests"])
     # Mirror the pinned upstream compiler CI's core and ownership gates. Native SDK application
