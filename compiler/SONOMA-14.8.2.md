@@ -123,3 +123,38 @@ Local products, the Node host namespace, runtime string lookups, Objective-C
 selectors, and static-archive-only paths are outside this check; use the SDK,
 client and native execution gates for those. Source-level API-availability
 warnings are checked separately under the selected Apple SDK.
+
+### Installed compiler sanitizer modes
+
+On the exact Intel host, the full qualifier also runs the **installed** Blood
+compiler in development and release for each of `--asan`, `--tsan` and
+`--ubsan`. These are the upstream LLVM/Clang routes, not the experimental
+direct-image backend. In an isolated checkout of a small valid Blood + C +
+Objective-C package, each program must compute its expected mode-specific
+answer and its selected test must execute once, uncached, with both foreign
+frontends confirming the same instrumentation. The unoptimized Blood, C and
+Objective-C objects must carry real memory-check hooks for ASan/TSan. For UBSan,
+only the C and Objective-C objects must carry the signed-add abort handler;
+[upstream deliberately leaves Blood IR unchanged for UBSan](https://github.com/anomalyco/blood/blob/932e591be5ac93db64bb9fdc52c7ca8322485431/compiler/codegen/sanitizer.blood).
+The checks use no invalid accesses, overflow or races, and do not claim leak coverage.
+
+For every mode/profile pair the new executable must strongly link the matching
+`libclang_rt.*_osx_dynamic.dylib`. The executable itself enumerates its loaded
+dyld images. The loaded file must be the same file as the selected Clang's
+x86_64 compiler-rt dylib, not merely have the same filename. The mode report
+records the selected compiler, SDK, Xcode version when available, program and
+runtime hashes. A strict direct request must refuse without replacing the warm
+LLVM executable; incompatible combinations (two sanitizers, bootstrap IR with
+a sanitizer, VM or page-guarded tests with a sanitizer) must fail explicitly.
+[Apple documents its three sanitizer flags and the 64-bit macOS requirement for TSan](https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early).
+No Xcode libraries are copied into the release.
+
+To run just this subset on the target:
+```sh
+python3 -B compiler/check_sonoma_sanitizers.py --blood /absolute/installed/blood \
+  --report /absolute/new-compiler-sanitizers.json
+```
+A Linux x86_64 developer may exercise the clean build/test, instrumentation and
+argument controls with the separate `--linux-smoke` option and matching Linux
+Clang/compiler-rt. A Linux result never qualifies Darwin and contains no dyld
+evidence. The subset alone does not qualify the port on any OS.

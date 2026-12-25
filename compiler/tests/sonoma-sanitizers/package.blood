@@ -1,0 +1,7 @@
+Package {
+  name: "sanprobe"
+  src: "src"
+  entry: "sanprobe.main"
+  ffi: Ffi { symbols: ["nk_san_*"], common: Link { c_sources: ["probe_c.c", "probe_objc.m"] } }
+  batches: [Batch { name: "sanprobe", include: ["src/"] }]
+}

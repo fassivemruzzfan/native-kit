@@ -1,0 +1,29 @@
+namespace sanprobe;
+
+extern service Witness {
+    fn c(xs: [u8], base: i32) -> i32 = "nk_san_c"
+    fn objc(xs: [u8], base: i32) -> i32 = "nk_san_objc"
+    fn c_mode() -> i32 = "nk_san_c_mode"
+    fn objc_mode() -> i32 = "nk_san_objc_mode"
+}
+
+fn clean(xs: [u8]) -> u8 needs { Witness } {
+    let n = Witness.c(xs, 9)
+    let m = Witness.objc(xs, n)
+    if xs.len == 3u64 && xs[1] == 5u8 && n == 12 && m == 19 { 37u8 } else { 2u8 }
+}
+
+// Only valid reads and sums. Native test children must not substitute a plain build.
+fn checked(mode: i32) -> bool needs { Witness } {
+    Witness.c_mode() == mode && Witness.objc_mode() == mode && clean([3u8, 5u8, 7u8]) == 37u8
+}
+
+pub fn main() -> u8 {
+    provide { Witness } {
+        if checked(1) { 38u8 } else if checked(2) { 39u8 }
+        else if checked(3) { 40u8 } else { 2u8 }
+    }
+}
+test "asan clean" { provide { Witness } { assert checked(1) } }
+test "tsan clean" { provide { Witness } { assert checked(2) } }
+test "ubsan clean" { provide { Witness } { assert checked(3) } }

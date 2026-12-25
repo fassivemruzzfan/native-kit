@@ -115,6 +115,15 @@ def qualify(transfer, out, host):
     require(sha256(built/"blood") == sha256(blood) and sha256(built/"blood-dev") == sha256(installed/"blood-dev"),
             "installed compiler differs from the packaged native self-build")
     env.update(BLOOD=str(blood), BLOOD_STD_STORE=str(installed/"std-store"), PATH=str(installed)+os.pathsep+env["PATH"])
+    sanitizers = out/"compiler-sanitizers.json"
+    stage("installed-compiler-sanitizers", [sys.executable, "-B", here/"check_sonoma_sanitizers.py",
+          "--blood", blood, "--report", sanitizers])
+    san_report = json.loads(sanitizers.read_text())
+    require(san_report.get("host") == host and san_report.get("blood_sha256") == sha256(blood) and
+            set(san_report["modes"]) == {"asan", "tsan", "ubsan"} and
+            all(set(profiles) == {"dev", "release"} and all(row.get("runtime") and row.get("cases_ran") == 1
+                for row in profiles.values()) for profiles in san_report["modes"].values()),
+            "sanitizer subset did not qualify all six mode/profile pairs with the installed compiler")
     stage("installed-native-compiler-abi", ["bash", here/"test-native-abi.sh"])
     clang = subprocess.check_output(["/usr/bin/xcrun", "--find", "clang"], env=env, text=True).strip()
     stage("relocate-and-execute-sdk-ir", [sys.executable, "-B", here/"test-portable-ir.py", "--blood", blood,
@@ -192,6 +201,7 @@ def qualify(transfer, out, host):
                   selected_witness_sha256=inner, toolchain_probe_sha256=sha256(out/"toolchain-probes.json"),
                   webkit_runtime_sha256=sha256(out/"webkit-runtime.json"),
                   direct_program_imports_sha256=sha256(direct_imports),
+                  sanitizer_subset_sha256=sha256(sanitizers),
                   direct_policy="BLOOD_EXPERIMENTAL_MACX64_DIRECT=1; explicit acceptance only")
     (release/"SHA256SUMS.txt").write_text("".join(f"{v}  {k}\n" for k,v in report["artifacts"].items()))
     # Incomplete/killed writes cannot leave a final success file.
