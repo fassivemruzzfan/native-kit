@@ -23,6 +23,24 @@ def sha256(path):
     return h.hexdigest()
 
 
+def check_hot_reload_result(report, host, compiler_digest, version):
+    """Bind actual paired plugin/host runs, not a Linux reference or a cdylib compile."""
+    require(report.get("blood_sha256") == compiler_digest and report.get("version") == version and
+            all(report.get("host", {}).get(k) == host[k] for k in ("machine", "version", "build", "vendor")) and
+            report.get("host", {}).get("system") == "Darwin", "hot reload used a different host or compiler")
+    modes = report.get("modes", {})
+    require(set(modes) == {"dev", "release"}, "both dylib modes must actually run")
+    for mode, m in modes.items():
+        images = [m.get(k, "") for k in ("first", "second", "incompatible", "host_sha256")]
+        require(all(isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) for x in images) and
+                len(set(images)) == 4 and m.get("shared_tid") is True and m.get("incompatible_not_loaded") is True and
+                m.get("host_state_values") == [10, 11, 14], mode + ": missing distinct real reload evidence")
+        abis = [m.get(k, {}) for k in ("same_state_abi", "changed_layout_abi")]
+        require(all(a.get("schema") == "blood.hot_state_abi.v3" and 'hash' in a and
+                    isinstance(a['hash'], str) and re.fullmatch(r"[0-9a-f]{32}", a['hash']) for a in abis) and
+                abis[0]['hash'] != abis[1]['hash'], mode + ": missing state layout change witness")
+
+
 def write_distribution_sums(release, expected):
     """Bind the files tested by the gate, not freshly computed hashes of whatever is present."""
     manifest = release/"SHA256SUMS.txt"
@@ -149,6 +167,10 @@ def qualify(transfer, out, host):
                 for row in profiles.values()) for profiles in san_report["modes"].values()),
             "sanitizer subset did not qualify all six mode/profile pairs with the installed compiler")
     stage("installed-native-compiler-abi", ["bash", here/"test-native-abi.sh"])
+    hot_dir = out/"paired-hot-reload"
+    stage("installed-upstream-paired-hot-reload", [sys.executable, "-B", here/"test-hot-reload.py", blood, hot_dir])
+    hot_report = hot_dir/"hot-reload-results.json"
+    check_hot_reload_result(json.loads(hot_report.read_text()), host, sha256(blood), version)
     clang = subprocess.check_output(["/usr/bin/xcrun", "--find", "clang"], env=env, text=True).strip()
     stage("relocate-and-execute-sdk-ir", [sys.executable, "-B", here/"test-portable-ir.py", "--blood", blood,
                                          "--clang", clang, "--kit", kit, "--native-execute"])
@@ -230,6 +252,7 @@ def qualify(transfer, out, host):
                   webkit_runtime_sha256=sha256(out/"webkit-runtime.json"),
                   direct_program_imports_sha256=sha256(direct_imports),
                   sanitizer_subset_sha256=sha256(sanitizers),
+                  paired_hot_reload_sha256=sha256(hot_report),
                   direct_policy="BLOOD_EXPERIMENTAL_MACX64_DIRECT=1; explicit acceptance only")
     # Incomplete/killed writes cannot leave a final success file.
     pending = out/".qualification.pending"

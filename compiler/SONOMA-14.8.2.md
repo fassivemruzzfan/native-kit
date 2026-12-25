@@ -59,6 +59,15 @@ entire `make verify` SDK suite, exported SDK ZIP clients, direct-build cold/warm
 patch/last-good and cache controls, selected tests, and the pinned upstream core
 compiler/ownership test selections. The compiler corpus loads the test-bearing upstream source once, then runs each suite on that exact frozen head. The current independent parser roster requires **2,544 direct declarations**: query 875, store 166, ARM/Intel Darwin backend 82, x64 backend 129, ownership 1,188, query-v2 driver 99, std core 4 and the upstream std service-wiring regression 1. Focused runs are split at file boundaries (up to 160 direct tests); only the upstream ownership run requests all reaching callers. Every required name and complete uncached observation is checked. Optional transitive foreign-OS exclusions are reported by the compiler. These are declarations whose bodies ran, not proof that OS/architecture-guarded assertions for a different platform ran on Intel.
 
+The installed compiler also builds an ordinary upstream `--export-rt` executable and two
+`--emit dylib --state-type app.State` plugin versions in both dev and release modes.
+Each running host loads both versions, preserves its state across them (10 → 11 → 14),
+and checks shared runtime thread identity and allocation behavior. A changed layout must
+produce a different state ABI sidecar, and this incompatible plugin is not loaded. This
+is explicit host-driven reload, not an automatic file watcher or the C SDK `cdylib`.
+`compiler/test-hot-reload.py` can run this focused check against an installed package;
+its separate `--linux-reference` mode cannot satisfy the native qualification.
+
 The final Mach-O inventory is not a claim
 that every future API or every platform-specific upstream test was exercised.
 
