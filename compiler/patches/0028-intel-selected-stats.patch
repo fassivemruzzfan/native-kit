@@ -1,0 +1,13 @@
+diff --git a/compiler/runner/intel_selected_exec.blood b/compiler/runner/intel_selected_exec.blood
+index 80c85f0..80e1e0c 100644
+--- a/compiler/runner/intel_selected_exec.blood
++++ b/compiler/runner/intel_selected_exec.blood
+@@ -42,7 +42,7 @@ pub fn intel_stats(rows: IntelSelectedRows, elapsed: u64) -> bool needs { std.os
+     if !blood.drive_core.dev_stats_path_ok(path) { return true }
+     let what = if rows.jit { "jit" } else { "exec" }
+     let n = rows.rows.len(); let nj = if rows.jit { n } else { 0u64 }; let ne = n - nj
+-    let line = "runner=$what pid=${rows.pid} cases=$n jit_cases=$nj standalone=$ne run_ns=${rows.run_ns} elapsed_ns=$elapsed\n"
++    let line = "runner=$what pid=${rows.pid} cases=$n jit_cases=$nj standalone=$ne run_ns=${rows.run_ns} elapsed_ns=$elapsed backend=dev-macos-x64\n"
+     blood.drive_core.dev_stats_write_runner(path,line,blood.drive_core.env_text("BLOOD_DEV_CAPTURE") != "")
+ }
+ 
