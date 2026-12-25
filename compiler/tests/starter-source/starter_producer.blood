@@ -1,0 +1,92 @@
+/// Test support, separate process: the pinned Blood frontend generates and seals actual Darwin
+/// UnitInputs for the unchanged upstream scaffold and its real standard-library dependency tree.
+/// No writer, native image publisher, substitute source, or LLVM output is embedded in here.
+namespace blood.query;
+
+priv struct StarterProbeFault { reason: str }
+priv fn starter_fault(msg: str) -> StarterProbeFault { StarterProbeFault { reason: msg.clone() } }
+
+priv fn starter_capture(root: str, store: str, dest: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { StarterProbeFault } {
+    let triple = "x86_64-apple-darwin"
+    let disk = blood.drive_core.system_disk()
+    let ws = (try blood.drive_core.pkg_discover(mut disk, root)).ok() ?? fail starter_fault("workspace")
+    let owner = (try blood.store_v2.recover_tip(store)).ok() ?? fail starter_fault("staged store")
+    let catalog = (try owner.admit_catalog()).ok() ?? fail starter_fault("admission")
+    let main: Option<blood_core.DefId> = .None
+    let wanted = Set.new<str>()
+    for k in blood.link.rt_roots() { let _ = wanted.insert(k.clone()) }
+    for k in blood.link.rt_print_roots() { let _ = wanted.insert(k.clone()) }
+    let seen = Set.new<str>()
+    let rt: Vec<RuntimeRoot> = []
+    for e in catalog {
+        let label = blood.declared_join(e.name.ns, e.name.label)
+        if wanted.contains(label) && seen.insert(label.clone()) { rt.push(RuntimeRoot { name: label, id: e.id }) }
+        if e.name.pkg == "demo" && e.name.ns == "demo" && blood.ingest.vis_label(e.name.label) == "main" { main = .Some(e.id) }
+    }
+    let entry = main ?? fail starter_fault("demo.main binding")
+    if rt.len() == 0u64 { fail starter_fault("missing real runtime") }
+    let product = member_product(entry, .Link)
+    let fence = owner.owner()
+    let domain = blood_core.DomainDigest { space: blood_core.CacheSpace { toolchain: fence.exact, format: blood_core.CACHE_FORMAT }, policy: fence.scope }
+    let req = QueryRequest {
+        cache_dir: "$dest/query", mode: .Incremental, scope: .Roots([product.clone()]), index: .Selection, workers: 1, copy_answers: false,
+        domains: StageDomains { expand: domain, contract: domain, check: domain, access: domain, emit: domain, bake: domain, instance: domain, link: domain, tests: domain },
+        ban: BanFence { space: domain.space, state: .Clean, epoch: 1 },
+    }
+    req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: triple.clone(), dev_image: true, runtime: rt }))
+    for pkg in ws.pkgs {
+        let nm = ws.names.lookup(pkg.id) ?? fail starter_fault("manifest package")
+        req.parameters.insert(pkg_meta_key(nm), blood_core.packed(pkg))
+    }
+    let session = (try QuerySession.check(move owner, req)).ok() ?? fail starter_fault("pinned check")
+    defer { session.close() }
+    if !session.is_clean() { fail starter_fault("unclean app source") }
+    let link = (try session.selected_link(product)).ok() ?? fail starter_fault("sealed link")
+    if link.request.target != triple { fail starter_fault("incorrect selection target") }
+    let app: Vec<DevRow> = []
+    let std_count = 0u64
+    for row in link.units {
+        if row.name.pkg == "std" { std_count += 1u64 }
+        if row.name.pkg == "demo" {
+            let label = blood.ingest.vis_label(row.name.label)
+            if label == "main" || label == "greet" { app.push(row.clone()) }
+        }
+    }
+    if std_count == 0u64 || app.len() != 2u64 { fail starter_fault("not the complete original greeting and main") }
+    // Persist a genuine current-format close snapshot as well, never reinterpret a v4 seed cache as v5.
+    let closed = (try session.closed(product)).ok() ?? fail starter_fault("real .Main closed graph")
+    let .Main { entry_unit, lineage, .. } = closed.entry else { fail starter_fault("closed as a non-app") }
+    if closed.target != triple || !(closed.rt_mode is .Program) || entry_unit >= closed.units.len() || lineage != as_lineage(entry) || closed.runtime.len() == 0u64 { fail starter_fault("wrong checked app root") }
+    let main_body = closed.units[entry_unit]
+    let named_main = for row in app { if blood.ingest.vis_label(row.name.label) == "main" && row.memo == main_body.content && row.id == main_body.id { break true } } else { false }
+    if !named_main { fail starter_fault("sealed root not the real demo.main body") }
+    std.sys.Fs.write("$dest/selected-root", blood_core.packed((main_body.id,main_body.content,entry_unit))) ?? fail starter_fault("persist selected main identity")
+    let inputs = (try session.selected_inputs(product, app)).ok() ?? fail starter_fault("authentic input facets")
+    let done = Set.new<str>()
+    for i in 0u64..inputs.len() {
+        let row = app[i]
+        let label = blood.ingest.vis_label(row.name.label)
+        if !done.insert(label.clone()) { fail starter_fault("duplicate source input") }
+        if inputs[i].target != triple || !(inputs[i].rt_mode is .Program) { fail starter_fault("wrong real unit target or runtime") }
+        let bytes = blood_core.packed(inputs[i])
+        if (try verify_dev_input_bytes(bytes.view_of(), row.stamp)).is_err() { fail starter_fault("source digest mismatch") }
+        std.sys.Fs.write("$dest/$label.uin", bytes) ?? fail starter_fault("save units")
+        std.sys.Fs.write("$dest/$label.row", blood_core.packed(row)) ?? fail starter_fault("save rows")
+    }
+    std.sys.Fs.write("$dest/selection.link", blood_core.packed(link)) ?? fail starter_fault("save link")
+    if !session.complete_selection() || !done.contains("greet") || !done.contains("main") { fail starter_fault("incomplete selection") }
+    std.os.print("two genuine x86_64-Darwin Program app inputs; $std_count checked std units\n") ?? ()
+}
+
+pub fn starter_capture_main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        if (std.sys.Env.var("BLOOD_STARTER_PRODUCT") ?? "main") == "test" { return starter_capture_test() }
+        let root = std.sys.Env.var("BLOOD_STARTER_SOURCE") ?? return 2u8
+        let store = std.sys.Env.var("BLOOD_STARTER_STORE") ?? return 2u8
+        let dest = std.sys.Env.var("BLOOD_STARTER_OUT") ?? return 2u8
+        match try starter_capture(root, store, dest) {
+            .Ok(_) => 0u8
+            .Err(e) => { std.os.eprint("source capture failed: ${e.reason}\n") ?? (); 1u8 }
+        }
+    }
+}
