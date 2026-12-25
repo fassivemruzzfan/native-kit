@@ -1,5 +1,5 @@
 diff --git a/compiler/dev/worker.blood b/compiler/dev/worker.blood
-index 5359888..f1490d3 100644
+index 5359888..04c2ddd 100644
 --- a/compiler/dev/worker.blood
 +++ b/compiler/dev/worker.blood
 @@ -47,6 +47,12 @@ priv extern service MacDevWorkerSys {
@@ -15,17 +15,19 @@ index 5359888..f1490d3 100644
  /// `shareable`: `spawn_isolated_worker` runs inside a query's `PoolTasks` workers (the native
  /// comptime worker's late spawn); `linux_close_from` only resolves `addclosefrom_np` via
  /// `RTLD_DEFAULT` and mutates the caller-owned `SpawnActions`.
-@@ -983,7 +989,12 @@ pub fn spawn_isolated_worker(
+@@ -983,6 +989,15 @@ pub fn spawn_isolated_worker(
      if std.sys.ProcSys.actions_init(mut actions) != 0i32 { fail Fallback { reason: "worker spawn actions_init failed" } }
      defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
      for pair in pass_fds {
--        if std.sys.ProcSys.actions_dup(mut actions, pair.0, pair.1) != 0i32 {
 +        // Darwin's dup2(fd, fd) leaves FD_CLOEXEC set. Explicitly inherit
 +        // a listener that already occupies the worker's destination slot.
-+        if std.os.macos() && pair.0 == pair.1 {
-+            let rc = provide { MacSpawnSys } { MacSpawnSys.inherit_fd(mut actions, pair.0) }
-+            if rc != 0i32 { fail Fallback { reason: "worker spawn addinherit failed" } }
-+        } else if std.sys.ProcSys.actions_dup(mut actions, pair.0, pair.1) != 0i32 {
++        if std.os.target_os() == 1u8 {
++            if pair.0 == pair.1 {
++                let rc = provide { MacSpawnSys } { MacSpawnSys.inherit_fd(mut actions, pair.0) }
++                if rc != 0i32 { fail Fallback { reason: "worker spawn addinherit failed" } }
++                continue
++            }
++        }
+         if std.sys.ProcSys.actions_dup(mut actions, pair.0, pair.1) != 0i32 {
              fail Fallback { reason: "worker spawn actions_dup failed" }
          }
-     }
