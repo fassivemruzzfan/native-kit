@@ -113,7 +113,8 @@ def qualify(transfer, out, host):
           "THIRD-PARTY-NOTICES.md", "UPSTREAM_REV"])
     # The installer and later archive round-trip both require the checksum now,
     # not only after final qualification. This hashes the exact just-built tar.
-    (release/"SHA256SUMS.txt").write_text(f"{sha256(tar)}  {tar.name}\n")
+    compiler_archive_sha = sha256(tar)
+    (release/"SHA256SUMS.txt").write_text(f"{compiler_archive_sha}  {tar.name}\n")
     installed = out/"installed"; blood = installed/"blood"
     stage("install-exact-compiler-archive", [sys.executable, "-B", here/"install-intel.py", tar, installed])
     require(sha256(built/"blood") == sha256(blood) and sha256(built/"blood-dev") == sha256(installed/"blood-dev"),
@@ -175,6 +176,7 @@ def qualify(transfer, out, host):
     require(inner and "resident-assertion-once/children.tsv" in inner and
             "real-resident-cohort/backend.runner" in inner and "tape-replay-fails/stdout" in inner,
             "selected-test evidence missing before final publication")
+    require(sha256(tar) == compiler_archive_sha, "compiler release archive changed after native installation and round-trip")
     report = dict(format="native-kit-sonoma-14.8.2-qualification-v1", started=start, ended=now(), host=host,
                   fork_commit=rev, compiler_source=json.loads(source.read_text()), compiler_version=version,
                   upstream_core_counts=counts, input={"name": transfer.name, "sha256": sha256(transfer)},

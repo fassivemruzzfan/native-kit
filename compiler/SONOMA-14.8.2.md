@@ -10,7 +10,7 @@ attestation. No self-hosted runner, persistent credentials, OS reinstall, releas
 publication, or user data collection is required by the gate.
 
 On that Mac use a full checkout of the commit you want to test. Install the
-working build/test prerequisites before starting: Apple developer tools with
+working build/test prerequisites before starting (see the [exact compatible toolchain](SONOMA-1482-TOOLCHAIN.md)): Apple developer tools with
 Clang/Swift and a macOS SDK, Python 3, Git, Bash, make, jq, Node with executable
 TypeScript support and its N-API headers, Rust, FFmpeg and ffprobe (including
 libx264). Use a logged-in graphical session: the unmodified native-kit SDK
