@@ -101,3 +101,25 @@ When a compiler patch intentionally changes a covered test, regenerate the revie
 `python3 -B compiler/generate_sonoma_corpus.py /path/to/patched-blood /path/to/blood-source-scan`.
 Compare the generated roster with the old one; **do not** generate expectations from
 the compiler being qualified. Neither the scanner nor its build dependencies are required on the Sonoma Mac.
+
+### Check real imports against the running OS
+
+The full qualifier builds a tiny separate Intel executable for **each recorded Apple
+provider** of the finished compiler, CLI, dylib and non-Swift client binaries in
+its inventory. It also checks the actual cold direct Program and its pinned
+provider while the extracted-compiler test still holds them, saving their hashes
+and bindings in `direct-program-imports.json`. Each executable contains only a table of non-lazy pointers and a
+loop that checks every required pointer for null. The gate rechecks the
+[Mach-O two-level binding](https://github.com/apple-oss-distributions/dyld/blob/main/doc/man/man3/dlsym.3)
+for the original provider and symbol spelling before actually starting that
+executable on 14.8.2. Linking against a newer SDK alone does not pass. No input
+product, arbitrary user path or third-party dylib is loaded by the probe; the
+only external dependencies allowed are that recorded public system provider and
+libSystem. Legitimate re-exports by the named provider are allowed.
+
+`compiler/check_sonoma_imports.py` prints a per-provider JSON report to the
+qualification log. Weak imports/weak-only loads are reported, not required.
+Local products, the Node host namespace, runtime string lookups, Objective-C
+selectors, and static-archive-only paths are outside this check; use the SDK,
+client and native execution gates for those. Source-level API-availability
+warnings are checked separately under the selected Apple SDK.

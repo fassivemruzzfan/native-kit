@@ -90,6 +90,12 @@ rpath=$(/usr/bin/otool -l live | awk '$1=="cmd"{m=$2;next} m=="LC_RPATH"&&$1=="p
 [[ "$rpath" = /* && "$rpath" != *$'\n'* && -f "$rpath/libblood_rt_dev.dylib" ]] || { echo "invalid provider RPATH: $rpath" >&2; exit 1; }
 provider="$rpath/libblood_rt_dev.dylib"
 /usr/bin/codesign --verify --strict "$provider"; bash "$here/verify-macho.sh" "$provider"
+if [[ -n "${BNK_EXACT_DIRECT_IMPORT_REPORT:-}" ]]; then
+    # The exact-host runner allocates a fresh evidence file. Consume the real cold image
+    # and its verified provider here, before this disposable private workspace is removed.
+    [[ "$BNK_EXACT_DIRECT_IMPORT_REPORT" = /* && ! -e "$BNK_EXACT_DIRECT_IMPORT_REPORT" && ! -L "$BNK_EXACT_DIRECT_IMPORT_REPORT" ]]
+    (set -C; python3 -B "$here/check_sonoma_imports.py" "$tmp/live" "$provider" >"$BNK_EXACT_DIRECT_IMPORT_REPORT")
+fi
 cp live cold.bin; cp "$receipt" cold.receipt; cp "$index" cold.index
 run_mode warm demo; cmp cold.bin live; cmp cold.receipt "$receipt"; cmp cold.index "$index"
 sed 's/hello from demo/hello from edit/g' demo/main.blood > source.new; mv source.new demo/main.blood

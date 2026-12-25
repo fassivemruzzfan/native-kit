@@ -130,7 +130,7 @@ def chained(b, record):
         record(ordinal, cstr(pool, v >> (32 if kind == 3 else 9)), bool(v & (1 << bits)))
 
 
-def parse(data, object_only=False):
+def parse(data, object_only=False, *, load_records=None):
     b = intel_slice(data)
     magic, cpu, cpu_sub, typ, count, command_bytes, _, _ = words('<8I', b)
     need((magic, cpu, cpu_sub & 0xffffff) == (0xfeedfacf, CPU, 3),
@@ -152,6 +152,8 @@ def parse(data, object_only=False):
                 ident = lib
             else:
                 loads.append(lib)
+                if load_records is not None:
+                    load_records.append((cmd, lib))
         elif cmd == 0x32:
             platform, version = words('<II', part, 8)
             need(platform == 1, f'non-macOS platform {platform}')
