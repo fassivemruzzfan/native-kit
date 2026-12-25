@@ -1,0 +1,544 @@
+diff --git a/compiler/dev_arm64/intel_test_image.blood b/compiler/dev_arm64/intel_test_image.blood
+new file mode 100644
+index 0000000..f48ad52
+--- /dev/null
++++ b/compiler/dev_arm64/intel_test_image.blood
+@@ -0,0 +1,112 @@
++/// A selected Test is a compiler-generated Test dispatch, frozen under its own
++/// private directory. Program-cache records retain their original packed schema.
++/// Neither an ordinary Program nor an arbitrary MH_EXECUTE is a case executable.
++namespace blood.dev_arm64;
++
++priv const FROZEN_INTEL_TEST: str = "blood.dev.macos-x86_64.selected.v1:"
++
++pub fn IntelMachImage.selected_count(i: IntelMachImage) -> u64 {
++    let end = FROZEN_INTEL_TEST.len + 64u64
++    if i.format.len <= end + 1u64 || !i.format.starts_with(FROZEN_INTEL_TEST) || i.format[end..end+1u64] != ":" { return 0u64 }
++    let n = std.text.parse_u64(i.format[end+1u64..i.format.len]) ?? return 0u64
++    if n > 4294967295u64 { 0u64 } else { n }
++}
++
++pub fn IntelMachImage.selected_ready(i: IntelMachImage) -> bool {
++    i.selected_count() > 0u64 && i.inode() != 0 && i.size() != 0 && i.size() <= blood.dev.INTEL_SNAPSHOT_LIMIT
++        && i.path().starts_with("/") && normalize_worker_rpath(i.provider_dir()) == .Some(i.provider_dir())
++}
++
++priv fn selected_frozen_hash(i: IntelMachImage) -> str {
++    i.format[FROZEN_INTEL_TEST.len..FROZEN_INTEL_TEST.len+64u64].clone()
++}
++
++/// Called only after the K2 publisher verifies the closed Test's lineage, case
++/// order/count, and live image and provider proofs, under the image writer lock.
++pub fn freeze_selected_intel(image: IntelMachImage, dest: str, count: u64) -> IntelMachImage needs { std.sys.Fs, std.os.Libc } fails { blood.dev.BackendFault } {
++    if count == 0 || count > 4294967295u64 || !image.receipt_ready() || !dest.starts_with("/") || image.path() == dest ||
++        dest.contains("\0") || (try std.sys.Fs.lstat(dest)).is_ok() { fail invalid("expected a fresh selected Intel Test destination") }
++    let parent = std.path.parent(dest) ?? fail invalid("missing Intel Test snapshot parent")
++    let dir = match (try blood.dev.open_private_dir(parent)) { .Ok(d) => move d, .Err(e) => fail invalid(e.reason) }
++    defer std.os.DirFd.close_quiet(move dir)
++    let leaf = std.path.file_name_in(.Posix,dest) ?? fail invalid("invalid Intel Test leaf")
++    if leaf == "" || leaf == "." || leaf == ".." || leaf.contains("/") { fail invalid("invalid Intel Test leaf") }
++    let result = snapshot_intel(image,dest)?
++    errdefer { let _ = try std.sys.Fs.remove(dest) }
++    if result.inode() == image.inode() || result.size() != image.size() { fail invalid("Intel Test did not receive its own frozen inode") }
++    let readonly = match (try blood.dev.open_regular_at(dir,leaf,true)) { .Ok(d) => move d, .Err(e) => fail invalid(e.reason) }
++    defer std.os.close_quiet(move readonly)
++    let st = readonly.fstat() ?? fail io_fault("stat frozen Intel Test")
++    if std.sys.stat_ino(st) != result.inode() || std.sys.stat_size(st) != result.size().to_i64() { fail invalid("Intel Test snapshot inode changed") }
++    std.os.fchmod(readonly.borrow().raw_fd(),0o500u32) ?? fail io_fault("set read-only Intel Test mode")
++    let frozen = match (try blood.dev.hash_fd_bounded(readonly,dest,.None,blood.dev.INTEL_SNAPSHOT_LIMIT)) { .Ok(h) => h.hex(), .Err(e) => fail invalid(e.reason) }
++    if runtime_digest(image.path())? != frozen { fail invalid("Intel Test snapshot differs from source generation") }
++    result.format = "${FROZEN_INTEL_TEST}${frozen}:$count"
++    result
++}
++
++/// No public constructor, and no shared packed/IPC schema with an ordinary
++/// Program. Only the selected-image conversion constructs this wrapper.
++pub struct IntelFrozenTestReceipt { priv image: IntelJitReceipt }
++
++pub fn selected_intel_jit(i: IntelMachImage) -> IntelFrozenTestReceipt needs { std.sys.Fs } fails { blood.dev.BackendFault } {
++    if !i.selected_ready() { fail invalid("ordinary Intel Program is not a selected Test") }
++    let expected = selected_frozen_hash(i)
++    let normal = IntelMachImage { inner: i.inner.clone() }
++    let receipt = intel_jit_image(normal)?
++    if receipt.digest != expected { fail invalid("frozen selected Intel Test changed") }
++    IntelFrozenTestReceipt { image: move receipt }
++}
++
++pub fn run_frozen_intel_resident(r: IntelFrozenTestReceipt, cmds: Vec<std.sys.Command>, width: u64) -> RunWorkerResult needs { std.os.Libc } {
++    run_intel_worker_checked(r.image,cmds,width,true)
++}
++
++/// Explicit JIT-off / host-effects lane. The executable is not reported as a
++/// JIT. Keep the exact provider and mode-0500 image open across submission.
++pub fn run_selected_intel_exec(r: IntelFrozenTestReceipt, cmds: Vec<std.sys.Command>, width: u64, require_jit: bool) -> blood.dev.IntelSnapshotRun needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
++    let i = r.image
++    if require_jit { return .Declined("a signed executable is not an Intel JIT") }
++    if !blood.dev.intel_selected_host() || i.schema != INTEL_JIT_SCHEMA || width == 0 || width > 64 || cmds.len() == 0 || cmds.len() > 256 { return .Declined("ineligible Intel signed Test window") }
++    let pin = match (try pin_provider_dir_for_dlopen(i.root)) { .Ok(p) => move p, .Err(e) => return .Declined(blood.dev.fault_text(e)) }
++    defer close_pinned_provider(move pin)
++    if pin.canonical_root != i.root || !provider_still_pinned(pin) { return .Declined("Intel selected provider changed") }
++    let parent = std.path.parent(i.path) ?? return .Declined("Intel Test has no private parent")
++    let leaf = std.path.file_name_in(.Posix,i.path) ?? return .Declined("Intel Test has no leaf")
++    let dir = match (try blood.dev.open_private_dir(parent)) { .Ok(d) => move d, .Err(e) => return .Declined(e.reason) }
++    defer std.os.DirFd.close_quiet(move dir)
++    let image_fd = match (try blood.dev.open_regular_at(dir,leaf,true)) { .Ok(d) => move d, .Err(e) => return .Declined(e.reason) }
++    defer std.os.close_quiet(move image_fd)
++    let st_fd = image_fd.fstat() ?? return .Declined("stat open Intel Test")
++    if std.sys.stat_ino(st_fd) != i.inode || std.sys.stat_size(st_fd) != i.size.to_i64() || (std.sys.stat_mode(st_fd).to_u32() & 0o7777u32) != 0o500u32 { return .Declined("expected original read-only Intel Test") }
++    let d = match (try blood.dev.hash_fd_bounded(image_fd,i.path,.None,blood.dev.INTEL_SNAPSHOT_LIMIT)) { .Ok(h) => h.hex(), .Err(e) => return .Declined(e.reason) }
++    if d != i.digest { return .Declined("frozen Intel Test bytes changed") }
++    let st = std.sys.Fs.lstat(i.path) ?? return .Declined("stat frozen Intel Test")
++    if !(st.kind is .File) || st.inode != i.inode || st.len != i.size { return .Declined("frozen Intel Test identity changed") }
++    let b = std.sys.Fs.read_regular_bounded_nofollow(i.path,i.size) ?? return .Declined("read frozen Intel Test")
++    let l = match (try intel_jit_layout(b.view_of(),i.digest)) { .Ok(l) => l, .Err(e) => return .Declined(e.reason) }
++    if l.root != pin.canonical_root { return .Declined("unexpected Intel Test provider") }
++    let window: Vec<std.sys.Command> = []
++    for orig in cmds {
++        if orig.program != i.path || (orig.cwd != "" && !orig.cwd.starts_with("/")) { return .Declined("invalid signed Intel Test command") }
++        if orig.env is .Some(env) {
++            for e in env { if e.starts_with("DYLD_") || e.starts_with("LD_PRELOAD=") || e.starts_with("LD_LIBRARY_PATH=") { return .Declined("Intel Test overrides loader environment") } }
++        } else {
++            provide { std.sys.SystemEnv } {
++                for v in std.sys.Env.vars_bytes() {
++                    let k = std.bytes.to_str(v.key.view_of()) ?? return .Declined("invalid inherited Intel Test environment")
++                    if k.starts_with("DYLD_") || k == "LD_PRELOAD" || k == "LD_LIBRARY_PATH" { return .Declined("Intel Test inherits loader override") }
++                }
++            }
++        }
++        window.push(orig.clone())
++    }
++    let before = std.os.lstat(i.path) ?? return .Declined("Intel Test gone before submission")
++    if std.sys.stat_ino(before) != i.inode || std.sys.stat_mode(before) != std.sys.stat_mode(st_fd) { return .Declined("Intel Test changed before submission") }
++    // Every error after submission is terminal; no case is replayed.
++    let out = std.sys.run_capture_batch(window,width) ?? return .Failed("signed Intel Test failed after submission")
++    let after = std.os.lstat(i.path) ?? return .Failed("Intel Test gone after submission")
++    if std.sys.stat_ino(after) != i.inode || std.sys.stat_mode(after) != std.sys.stat_mode(st_fd) { return .Failed("Intel Test changed after submission") }
++    if out.len() != cmds.len() || !provider_still_pinned(pin) { return .Failed("incomplete or changed signed Intel Test after submission") }
++    .Ran(out)
++}
+diff --git a/compiler/drive/test_run/exec/batch.blood b/compiler/drive/test_run/exec/batch.blood
+index 73dcb89..aee2865 100644
+--- a/compiler/drive/test_run/exec/batch.blood
++++ b/compiler/drive/test_run/exec/batch.blood
+@@ -34,7 +34,10 @@ fn k2_same_x64_image(a: blood.dev_x64.Image, b: blood.dev_x64.Image) -> bool {
+ fn k2_same_native_group(a: K2Exec, b: K2Exec) -> bool {
+     match a {
+         .Image(.X64(ia), _, _) => match b { .Image(.X64(ib), _, _) => k2_same_x64_image(ia, ib), _ => false }
+-        .Image(.MacX64(_), _, _) => false // A Program is not a selected-test cohort.
++        .Image(.MacX64(ia), _, _) => match b {
++            .Image(.MacX64(ib), _, _) => ia.selected_ready() && ib.selected_ready() && ia.path() == ib.path() && ia.inode() == ib.inode(),
++            _ => false,
++        }
+         .Image(.Arm64(ia), _, _) => match b { .Image(.Arm64(ib), _, _) => ia.path == ib.path, _ => false }
+         .Binary(ba, _) => match b { .Binary(bb, _) => ba == bb, _ => false }
+         .Bundle(_, _, _) => false
+@@ -63,6 +66,7 @@ fn k2_queued_arm64_isolated(item: K2QueuedNative) -> bool {
+ 
+ fn k2_same_native_group_item(a: K2QueuedNative, b: K2QueuedNative, dev_jit_off: bool) -> bool {
+     if !k2_same_native_group(a.exec, b.exec) { return false }
++    if a.exec is .Image(.MacX64(_),_,_) { return k2_queued_arm64_isolated(a) == k2_queued_arm64_isolated(b) }
+     if !dev_jit_off && a.exec is .Image(.Arm64(_), _, _) {
+         return k2_queued_arm64_isolated(a) == k2_queued_arm64_isolated(b)
+     }
+@@ -450,7 +454,8 @@ fn k2_batch_eligible(t: blood.runner.SelectedTest, cut: Option<str>, policy: blo
+     }
+     match exec {
+         .Image(dev_img, _, _) => match dev_img {
+-            .MacX64(_) => false
++            .MacX64(img) => img.selected_ready() && k2_cohort_lane(t,.Assemble(.MacX64),policy) is .Some(.Direct(.MacX64))
++                && k2_arm64_batch_eligible(blood.dev.intel_selected_host(),tier.cacheable() && !t.process,policy.jit)
+             .X64(_) => k2_cohort_lane(t, .Assemble(.X64), policy) is .Some(.Direct(.X64))
+                 && std.os.linux() && blood.drive_core.env_text("BLOOD_DEV_JIT") != "0"
+             // On macOS, batch both cacheable ARM64 cohorts (via the resident MAP_JIT worker in
+@@ -519,7 +524,7 @@ fn k2_fallback_bundle_batch(mut disk: blood.drive_core.Disk, owner: blood.store_
+ fn k2_native_batch_program(rep_exec: K2Exec, cwd: str) -> str {
+     match rep_exec {
+         .Image(.X64(img), _, _) => "cohort:${img.provider.hex()}"
+-        .Image(.MacX64(_), _, _) => "" // Explicit refusal; never exec a mutable Program path.
++        .Image(.MacX64(img), _, _) => if img.selected_ready() { img.path() } else { "" }
+         .Image(.Arm64(a), _, _) => blood.runner.abs_against(a.path, cwd)
+         .Binary(bin, _) => blood.runner.abs_against(bin, cwd)
+         .Bundle(_, _, _) => ""
+@@ -593,6 +598,9 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
+             if v.test_def != item.t.cone.test_def {
+                 r.choices[item.choice_idx].observation = .Some(blood.runner.TestObservation { engine: item.t.engine, stop: .Gap, detail: "mismatched native test dispatch" })
+                 valid_group = false
++            } else if rep_exec is .Image(.MacX64(img),_,_) && v.dispatch.to_u64() >= img.selected_count() {
++                r.choices[item.choice_idx].observation = .Some(blood.runner.TestObservation { engine: item.t.engine, stop: .Gap, detail: "native Test dispatch outside frozen Intel image" })
++                valid_group = false
+             } else if rep_exec is .Image(.X64(_), _, _) {
+                 let in_bounds = if x64_slots is .Some(n) { v.dispatch.to_u64() < n } else { false }
+                 if !in_bounds {
+@@ -668,7 +676,51 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
+         let width = k2_parallel_dispatch_width(std.os.cpu_count(), h.policy.jobs, cmds.len())
+         let step_w = if width < 1u64 { 1u64 } else { width }
+         let _ = blood.drive_core.advance_span(mut prof, mut phase, .TestRun)
+-        if rep_exec is .Image(.X64(img), _, _) {
++        if rep_exec is .Image(.MacX64(img),native,_) {
++            let total = group.len()
++            let isolated = k2_queued_arm64_isolated(queued[group[0]])
++            let plan = match blood.runner.intel_selected_run(img,native,isolated,h.policy.jit) {
++                .Err(why) => { k2_mark_batch_gap(h,queued,group,0u64,total,why,false,mut r); continue },
++                .Ok(plan) => plan,
++            }
++            let cap = if h.fail_fast { if step_w < 64u64 { step_w } else { 64u64 } } else { k2_arm64_worker_chunk_cap(step_w) }
++            let off: u64 = 0u64
++            while off < total && !r.stopped {
++                if !k2_live(owner,pin) { k2_refuse_batch_tail(queued,group,off,total,mut r); break }
++                let rem = total-off
++                let n = if rem < cap { rem } else { cap }
++                let end = off+n
++                let sub: Vec<std.sys.Command> = [cmds[off+k].clone() for k in 0..n]
++                let begin = std.rt.monotonic_ns()
++                match blood.runner.intel_run_selected_leased(plan,sub,step_w,group_gib,h.policy.jit) {
++                    .Declined(why) => { k2_mark_batch_gap(h,queued,group,off,total,why,false,mut r); break },
++                    .Failed(why) => {
++                        k2_mark_batch_gap(h,queued,group,off,end,why,true,mut r)
++                        if end < total { k2_mark_batch_gap(h,queued,group,end,total,"not run: prior Intel Test window failed",false,mut r) }
++                        break
++                    },
++                    .Ran(rows) => {
++                        if rows.rows.len() != n || !blood.runner.intel_stats(rows,std.rt.monotonic_ns()-begin) {
++                            k2_mark_batch_gap(h,queued,group,off,end,"incomplete Intel Test receipt",true,mut r)
++                            if end < total { k2_mark_batch_gap(h,queued,group,end,total,"not run: prior Intel Test window failed",false,mut r) }
++                            break
++                        }
++                        for k in 0..n {
++                            let item = queued[group[off+k]]
++                            let row = rows.rows[k]
++                            let completion = blood.runner.consume_test_done_slot(mut done_paths,off+k)
++                            let obs = k2_observe_batch_row(item.t,row,h.policy,completion)
++                            k2_record_obs_timing(mut h,item.t.name,obs.stop,row.elapsed_ms)
++                            k2_profile_batch_row(mut h,mut prof,item.t.name,row.elapsed_ms,n)
++                            r.choices[item.choice_idx].observation = .Some(obs)
++                            k2_verdict_settle(h,item.remembered,r.choices[item.choice_idx])
++                            if h.fail_fast && k2_choice_is_failure(r.choices[item.choice_idx]) { r.stopped = true }
++                        }
++                    },
++                }
++                off=end
++            }
++        } else if rep_exec is .Image(.X64(img), _, _) {
+             let total_x = group.len()
+             let step_x = if h.fail_fast { step_w } else { total_x }
+             let xoff: u64 = 0u64
+diff --git a/compiler/drive/test_run/exec/run.blood b/compiler/drive/test_run/exec/run.blood
+index 620d66d..7538e91 100644
+--- a/compiler/drive/test_run/exec/run.blood
++++ b/compiler/drive/test_run/exec/run.blood
+@@ -636,13 +636,18 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
+     let (cut, step) = k2_resolve_direct_step(disk, h, remembered.cut, mut t)?
+     let scratch_c: Option<str> = .None
+     defer { if scratch_c is .Some(tmp) { std.os.remove_all(tmp) ?? () } }
++    let intel_scratch: Option<str> = .None
++    defer { if intel_scratch is .Some(tmp) { std.os.remove_all(tmp) ?? () } }
+     let direct_sources: Option<Map<blood.link.UnitId, compiler.UnitSource>> = .None
+     let image: Option<(blood.emit.DevImage, blood.emit.NativeLinkSpec)> = if step is .Assemble(backend) {
+         let native = k2_native_inputs_cached(mut disk, mut h, t.target, path, mut native_memo)?
+         let sources = k2_collect_unit_sources(mut disk, owner, cs.result.evaluated.fence, mut h, link.units)
+         let (tests_dir, dev_cache, owned_scratch) = k2_direct_cache_dirs(h, ctx.cold) ?? fail HostRefusal { text: "cannot create direct native scratch" }
+         scratch_c = owned_scratch
+-        let dest = "$tests_dir/${blood.drive_core.runner_bin_name(t.cone.cone_obj_digest.hex(), t.target)}"
++        let dest = if backend is .MacX64 {
++            let (dir,path) = k2_cohort_snapshot_dest(tests_dir,blood.emit.selection_provider(link),t.target) ?? fail HostRefusal { text: "cannot create private Intel Test snapshot" }
++            intel_scratch = .Some(dir); path
++        } else { "$tests_dir/${blood.drive_core.runner_bin_name(t.cone.cone_obj_digest.hex(), t.target)}" }
+         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+         let assembled = qv2_host_image(mut cs, mut disk, h.identity, product, link, .Test, native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), t.name)?
+         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
+diff --git a/compiler/emit/dev/intel_selection.blood b/compiler/emit/dev/intel_selection.blood
+index 314305d..2eb3700 100644
+--- a/compiler/emit/dev/intel_selection.blood
++++ b/compiler/emit/dev/intel_selection.blood
+@@ -1,11 +1,13 @@
+ /// K2 Program image adapter for Darwin x86_64. An Intel index is complete, never a
+ /// Linux .k2.hot table or an Apple-Silicon split shell. A stream lock serializes the
+ /// selected graph, signed publication and final index seal. This does not select a
+-/// public backend or opt a Program into selected-test execution.
++/// public backend. Selected Test artifacts freeze a separate private inode and role under the lock.
+ namespace blood.emit;
+ 
+ priv const DEV_INTEL_K2_SCHEMA: str = "b2.k2.macos-x64.program.v1"
+ 
++priv const DEV_INTEL_TEST_SCHEMA: str = "b2.k2.macos-x64.selected-test.v1"
++
+ @derive(bind.Pack)
+ priv struct DevIntelK2State {
+     priv schema: str = DEV_INTEL_K2_SCHEMA
+@@ -26,6 +28,23 @@ priv fn dev_intel_program_contract(c: DevContract) -> bool {
+     dev_intel_k2_admits(c.backend,c.target,c.purpose,c.selection is .Single)
+ }
+ 
++/// Both K2 Test entrypoints are real: a cohort emits .Batch, whereas the
++/// counted/dirty/disabled-cohort path emits a single typed Test member.
++priv fn dev_intel_test_slots(c: DevContract) -> u64 {
++    if !(c.backend is .MacX64 && c.purpose is .Test && compiler.target_from_triple(c.target) is .Some(.X86_64MacOs)) { return 0u64 }
++    match c.selection {
++        .Batch(b) => b.products.len(),
++        .Single(p) => if p.phase is .Test && p.subject is .Member(_) && p.specialization.is_none() { 1u64 } else { 0u64 },
++    }
++}
++
++priv fn dev_intel_test_result(move published: DevPublished, dest: str, count: u64) -> DevPublished needs { std.os.Libc, std.sys.Fs } fails { EmitFault } {
++    let .MacX64(live) = published.image else { fail EmitFault.BodyGap { item: "Intel Test", reason: "wrong selected image" } }
++    let frozen = try { blood.dev_arm64.freeze_selected_intel(live,dest,count)? } catch { e => fail dev_arm64_error(e) }
++    published.image = .MacX64(move frozen)
++    published
++}
++
+ priv fn dev_intel_tool_matches(pin: DevIntelPin, tool: DevProviderTool) -> bool {
+     tool.x64_tools is .None && tool.tool == pin.tool && tool.generation == pin.tool_generation
+ }
+@@ -92,16 +111,21 @@ priv fn dev_intel_k2_result(move image: blood.dev_arm64.IntelMachImage, pin: Dev
+ 
+ priv fn dev_intel_selection_cold(mut cs: blood.query.QuerySession, mut selection: DevSelection, stream: Option<DevStream>, path: str, move package: DevPackage, host_cache: Option<str>, host_cache_access: HostCacheAccess, start: u64) -> DevPublished needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault, blood.dev.Fallback } {
+     let c = selection.contract.clone()
+-    if !dev_intel_program_contract(c) || !package.proved { fail blood.dev.Fallback { reason: "expected a proved Intel Darwin Program" } }
+-    let out = dev_canonical_output_path(path) ?? fail blood.dev.Fallback { reason: "cannot canonicalize Intel Darwin output" }
+-    if stream is .Some(st) && (!st.intel_macho || st.testing || st.standalone || st.no_cc_layer1 || st.path != out) {
++    let count = dev_intel_test_slots(c)
++    let testing = count != 0u64
++    if !(dev_intel_program_contract(c) || testing) || !package.proved { fail blood.dev.Fallback { reason: "expected a proved Intel Program or selected Test" } }
++    let dest = dev_canonical_output_path(path) ?? fail blood.dev.Fallback { reason: "cannot canonicalize Intel Darwin output" }
++    // Stream and execution destinations must always differ. If mutable native
++    // inputs exclude shared caching, both remain under the per-Test private dir.
++    let out = if testing { if stream is .Some(x) { x.path.clone() } else { "$dest.intel-live" } } else { dest.clone() }
++    if (testing && dest == out) || (stream is .Some(st) && (!st.intel_macho || st.testing != testing || st.standalone || st.no_cc_layer1 || st.path != out)) {
+         fail blood.dev.Fallback { reason: "incorrect Intel Darwin stream" }
+     }
+     let (tool,cc) = dev_intel_tool_probe(c) ?? fail blood.dev.Fallback { reason: "Intel Darwin provider compiler changed" }
+     let built = dev_intel_program_cold(mut cs,mut selection,out,move package,cc,host_cache,host_cache_access,start)?
+     let (primary,runtime,receipt) = dev_intel_publication_proofs(built.index.image,built.pin,tool) ?? fail blood.dev.Fallback { reason: "unverified Intel Darwin publication" }
+     let idx = DevIntelIndex { image: built.index.image, version: built.index.version, state: DevIntelK2State {
+-        directory: built.index.state, cc: cc.clone(), apple_objc: built.apple_objc, primary, runtime, receipt,
++        schema: if testing { DEV_INTEL_TEST_SCHEMA } else { DEV_INTEL_K2_SCHEMA }, directory: built.index.state, cc: cc.clone(), apple_objc: built.apple_objc, primary, runtime, receipt,
+     } }
+     let indexed = false
+     if stream is .Some(st) {
+@@ -110,17 +134,23 @@ priv fn dev_intel_selection_cold(mut cs: blood.query.QuerySession, mut selection
+     }
+     let stats = idx.image.stats()
+     dev_stats("backend=dev-macos-x64 mode=cold route=query indexed=$indexed functions=${stats.functions_compiled} bytes=${stats.bytes_compiled} pages=${stats.pages_rehashed} total_ns=${std.rt.monotonic_ns() - start}")
+-    dev_intel_k2_result(move idx.image,built.pin,move tool,move cc,primary,runtime)
++    let published = dev_intel_k2_result(move idx.image,built.pin,move tool,move cc,primary,runtime)
++    if testing { return dev_intel_test_result(move published,dest,count)? }
++    published
+ }
+ 
+ /// Patch only proved changed readers; retain no old bodies with mismatching ABI/provenance.
+ /// The signed clone is published by the Mach-O writer's compare-and-swap, not in-place edits.
+ /// The encoder writes a full new typed index, so it can record the exact new inlining sets.
+-priv fn dev_intel_selection_reuse(mut cs: blood.query.QuerySession, c: DevContract, rows: Vec<blood.query.DevRow>, sources: Map<blood.link.UnitId, compiler.UnitSource>, st: DevStream, start: u64) -> Option<DevPublished> needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault } {
+-    if !dev_intel_program_contract(c) || !st.intel_macho || st.testing || st.standalone || st.no_cc_layer1 { return .None }
++priv fn dev_intel_selection_reuse(mut cs: blood.query.QuerySession, c: DevContract, rows: Vec<blood.query.DevRow>, sources: Map<blood.link.UnitId, compiler.UnitSource>, st: DevStream, dest: str, start: u64) -> Option<DevPublished> needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault } {
++    let count = dev_intel_test_slots(c)
++    let testing = count != 0u64
++    let snapshot = if testing { dev_canonical_output_path(dest) ?? return .None } else { dest.clone() }
++    if !(dev_intel_program_contract(c) || testing) || !st.intel_macho || st.testing != testing || st.standalone || st.no_cc_layer1 || (testing && snapshot == st.path) { return .None }
+     let before = dev_generation(st.path) ?? return .None
+     let (idx,pin) = dev_intel_open<DevIntelK2State>(st) ?? return .None
+-    if idx.state.schema != DEV_INTEL_K2_SCHEMA { return .None }
++    let schema = if testing { DEV_INTEL_TEST_SCHEMA } else { DEV_INTEL_K2_SCHEMA }
++    if idx.state.schema != schema { return .None }
+     let (tool,cc) = dev_intel_tool_probe(c) ?? return .None
+     if idx.state.cc != cc { return .None }
+     if dev_intel_publication_proofs(idx.image,pin,tool,.Some((idx.state.runtime,idx.state.receipt))) != .Some((idx.state.primary,idx.state.runtime,idx.state.receipt)) { return .None }
+@@ -155,5 +185,7 @@ priv fn dev_intel_selection_reuse(mut cs: blood.query.QuerySession, c: DevContra
+         bytes = stats.bytes_compiled
+     } else if !dev_intel_pin_current(pin) || dev_generation(st.path) != .Some(before) { return .None }
+     dev_stats("backend=dev-macos-x64 mode=$mode route=query indexed=true functions=$n bytes=$bytes pages=$pages total_ns=${std.rt.monotonic_ns() - start}")
+-    .Some(dev_intel_k2_result(move idx.image,pin,move tool,move cc,idx.state.primary,idx.state.runtime))
++    let published = dev_intel_k2_result(move idx.image,pin,move tool,move cc,idx.state.primary,idx.state.runtime)
++    if testing { return .Some(dev_intel_test_result(move published,snapshot,count)?) }
++    .Some(published)
+ }
+diff --git a/compiler/emit/dev/projection.blood b/compiler/emit/dev/projection.blood
+index fec7a81..709caee 100644
+--- a/compiler/emit/dev/projection.blood
++++ b/compiler/emit/dev/projection.blood
+@@ -983,6 +983,11 @@ priv fn dev_prepare_selection_with(mut cs: blood.query.QuerySession, mut selecti
+         .Single(product) => (try cs.closed(product)).ok()
+         .Batch(batch) => (try cs.closed_test_batch(batch)).ok()
+     } ?? fail EmitFault.BodyGap { item: "query", reason: "unavailable cold program" }
++    if c.backend is .MacX64 && c.purpose is .Test && c.selection is .Single(p) {
++        let ok = p.phase is .Test && p.subject is .Member(id) && p.specialization.is_none()
++            && prog.entry is .Tests { cases, .. } && cases.len() == 1 && cases[0].lin == blood.query.as_lineage(id)
++        if !ok || prog.const_trap is .Trapped { fail EmitFault.BodyGap { item: "query", reason: "Intel singleton did not close as its requested Test" } }
++    }
+     if c.selection is .Batch(batch) {
+         if prog.const_trap is .Trapped { fail blood.dev.Fallback { reason: "constant trap in test batch" } }
+         let .Tests { cases, .. } = prog.entry else { fail EmitFault.BodyGap { item: "query", reason: "batch did not close as tests" } }
+diff --git a/compiler/emit/dev/selection.blood b/compiler/emit/dev/selection.blood
+index 8247344..e6530c9 100644
+--- a/compiler/emit/dev/selection.blood
++++ b/compiler/emit/dev/selection.blood
+@@ -1112,7 +1112,8 @@ priv fn dev_image_for(mut cs: blood.query.QuerySession, move contract: DevContra
+     defer { dev_unlock(move fd) }
+     if stream is .Some(held) && !blood.drive_core.env_is_one("BLOOD_DEV_FRESH") {
+         let hit = if contract.backend is .MacX64 {
+-            dev_intel_selection_reuse(mut cs, contract, single_rows, sources, held, start)?
++            let rows = match contract.selection { .Single(_) => single_rows.clone(), .Batch(b) => b.link.units.clone() }
++            dev_intel_selection_reuse(mut cs, contract, rows, sources, held, path, start)?
+         } else { match contract.selection {
+             .Single(_) => selection_patch_with(
+                 mut cs, contract, single_rows, sources, held, path, start, strict,
+@@ -1141,6 +1142,12 @@ pub fn dev_selection_image(mut cs: blood.query.QuerySession, product: blood_core
+     let start = std.rt.monotonic_ns()
+     let strict = dev_strict(opts.strict)
+     let .Some(backend) = dev_image_backend(purpose, link.request.target, opts, strict)? else { return .None }
++    if backend is .MacX64 && purpose is .Test {
++        let valid = product.phase is .Test && product.subject is .Member(id) && product.specialization.is_none()
++            && link.request.roots is .Tests { tests } && tests.len() == 1 && tests[0] == blood.query.as_lineage(id)
++            && link.cases.len() == 1 && link.cases[0].test_def == tests[0]
++        if !valid { return selection_decline_published("Intel singleton Test link does not match its requested member",strict)? }
++    }
+     let stream = dev_stream_for(product, purpose, opts, identity.emitter, identity.image, path, true)
+     let contract = dev_image_contract(cs, .Single(product), backend, purpose, opts, identity, selection_provider(link))
+     dev_image_for(mut cs, move contract, link.units, stream, opts, path, sources, move package, start, strict)?
+diff --git a/compiler/runner/intel_selected_exec.blood b/compiler/runner/intel_selected_exec.blood
+new file mode 100644
+index 0000000..80c85f0
+--- /dev/null
++++ b/compiler/runner/intel_selected_exec.blood
+@@ -0,0 +1,53 @@
++/// Direct Test dispatch accepts only immutable compiler-selected generations.
++namespace blood.runner;
++
++pub struct IntelSelectedRun { priv receipt: blood.dev_arm64.IntelFrozenTestReceipt, priv resident: bool }
++pub struct IntelSelectedRows { pub rows: Vec<std.sys.BytesOutput>, pub pid: u32, pub run_ns: u64, pub jit: bool }
++pub enum IntelSelectedResult { Declined(str), Failed(str), Ran(IntelSelectedRows) }
++
++pub fn intel_test_resident_policy(selected: bool, isolated: bool, plain: bool, off: bool, require: bool) -> Result<bool,str> {
++    if !selected { return .Err("ordinary Intel Darwin Program is not a selected Test") }
++    let resident = isolated && plain && !off
++    if require && !resident { return .Err(if !isolated || !plain { "the direct Intel JIT cannot run a host or FFI case" } else { "the direct Intel JIT is disabled" }) }
++    .Ok(resident)
++}
++
++pub fn intel_selected_run(img: blood.dev_arm64.IntelMachImage, native: blood.emit.NativeLinkSpec, isolated: bool, require: bool) -> Result<IntelSelectedRun,str> needs { std.os.Libc } {
++    let inputs = native.inputs
++    let plain = native.c_sources.len() == 0 && inputs.native_objs.len() == 0 && inputs.libs.len() == 0 && inputs.frameworks.len() == 0 && inputs.ld_flags.len() == 0
++    let off = blood.drive_core.env_text("BLOOD_DEV_JIT") == "0"
++    let resident = match intel_test_resident_policy(img.selected_ready(),isolated,plain,off,require) { .Ok(on) => on, .Err(why) => return .Err(why) }
++    let receipt = provide { std.sys.SystemFs } { match (try blood.dev_arm64.selected_intel_jit(img)) { .Ok(r) => r, .Err(e) => return .Err(blood.dev.fault_text(e)) } }
++    .Ok(IntelSelectedRun { receipt, resident })
++}
++
++/// Only a pre-commit decline may change lanes, never when JIT was requested.
++pub fn intel_run_selected(plan: IntelSelectedRun, cmds: Vec<std.sys.Command>, width: u64, require: bool) -> IntelSelectedResult needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
++    if !std.sys.allows_native_spawn() || width == 0 || width > 64 || cmds.len() == 0 || cmds.len() > 256 { return .Declined("ineligible Intel selected Test window") }
++    if plan.resident {
++        match blood.dev_arm64.run_frozen_intel_resident(plan.receipt,cmds,width) {
++            .Ran(out) => return .Ran(IntelSelectedRows { rows: out.outputs, pid: out.pid, run_ns: out.run_ns, jit: true }),
++            .Failed(e) => return .Failed(blood.dev.fault_text(e)),
++            .Declined(why) => if require { return .Declined(why) },
++        }
++    } else if require { return .Declined("Intel selected Test requires the resident worker") }
++    match blood.dev_arm64.run_selected_intel_exec(plan.receipt,cmds,width,false) {
++        .Ran(out) => .Ran(IntelSelectedRows { rows: out, pid: 0, run_ns: 0, jit: false }),
++        .Failed(why) => .Failed(why), .Declined(why) => .Declined(why),
++    }
++}
++
++pub fn intel_stats(rows: IntelSelectedRows, elapsed: u64) -> bool needs { std.os.Libc } {
++    let path = blood.drive_core.env_text("BLOOD_DEV_STATS")
++    if !blood.drive_core.dev_stats_path_ok(path) { return true }
++    let what = if rows.jit { "jit" } else { "exec" }
++    let n = rows.rows.len(); let nj = if rows.jit { n } else { 0u64 }; let ne = n - nj
++    let line = "runner=$what pid=${rows.pid} cases=$n jit_cases=$nj standalone=$ne run_ns=${rows.run_ns} elapsed_ns=$elapsed\n"
++    blood.drive_core.dev_stats_write_runner(path,line,blood.drive_core.env_text("BLOOD_DEV_CAPTURE") != "")
++}
++
++pub fn intel_run_selected_leased(plan: IntelSelectedRun, cmds: Vec<std.sys.Command>, jobs: u64, gib: u64, require: bool) -> IntelSelectedResult needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
++    let held = acquire_jobserver_lease_with(test_clamped_width(cmds.len(),if jobs>64 {64u64}else{jobs}),gib)
++    defer test_lease_release(mut held)
++    intel_run_selected(plan,cmds,held.width,require)
++}
+diff --git a/compiler/runner/selected_test_exec.blood b/compiler/runner/selected_test_exec.blood
+index 35a79b7..8937019 100644
+--- a/compiler/runner/selected_test_exec.blood
++++ b/compiler/runner/selected_test_exec.blood
+@@ -498,7 +498,11 @@ fn selected_native_launch(t: SelectedTest, p: TestPolicy, tier: blood.query.Test
+     match move choice {
+         .Binary(path) => .Ok(NativeLaunch { bin: path, jit: Option<TestJit>.None, require: false, named: false })
+         .Image(image, native) => match move image {
+-            .MacX64(_) => .Err("Intel Darwin Program image is not a selected-test module")
++            .MacX64(img) => {
++                let isolated = tier.cacheable() && !t.process
++                let plan = match intel_selected_run(img,native,isolated,p.jit) { .Ok(plan) => plan, .Err(why) => return .Err(why) }
++                .Ok(NativeLaunch { bin: img.path(), jit: .Some(.MacX64(plan)), require: p.jit, named: false })
++            }
+             .X64(x) => {
+                 if blood.drive_core.env_text("BLOOD_DEV_JIT") == "0" { return .Err("the x64 test image needs the in-process worker") }
+                 .Ok(NativeLaunch { bin: t.name.clone(), jit: Option<TestJit>.Some(TestJit.X64(x)), require: false, named: true })
+@@ -1200,6 +1204,9 @@ pub fn run_tests_batch(t: SelectedTest, p: TestPolicy, validated: ValidatedNativ
+     if t.abi.vm_only() || t.engine is .Vm | .Auto || p.trace || p.source is .Search || t.span.count == 0 {
+         return TestObservation { stop: .Gap, detail: "invalid native test plan", ..out }
+     }
++    if choice is .Image(.MacX64(i),_) && validated.dispatch.to_u64() >= i.selected_count() {
++        return TestObservation { stop: .Gap, detail: "native Test dispatch outside frozen Intel image", ..out }
++    }
+     let is_binary = choice is .Binary(_)
+     let tier: blood.query.TestTier = if t.process { .HostEffectful } else { t.cone.tier }
+     let launch = match selected_native_launch(t, p, tier, move choice) {
+diff --git a/compiler/runner/test_exec.blood b/compiler/runner/test_exec.blood
+index 60aa7c3..4c63a73 100644
+--- a/compiler/runner/test_exec.blood
++++ b/compiler/runner/test_exec.blood
+@@ -789,12 +789,12 @@ pub fn build_native_case_cmd(
+     .Some(cmd)
+ }
+ 
+-pub enum TestJit { Arm64(blood.dev_arm64.JitImage), X64(blood.dev_x64.Image) }
++pub enum TestJit { Arm64(blood.dev_arm64.JitImage), X64(blood.dev_x64.Image), MacX64(IntelSelectedRun) }
+ 
+ /// Write actual child results before UTF-8 decoding, verdicts, elapsed-time
+ /// formatting or seed reduction. Only the explicit differential harness pays
+ /// for the hex encoding; each row is one invocation, including retries.
+-priv fn capture_native_rows(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds: Vec<std.sys.Command>, outputs: Vec<std.sys.BytesOutput>, worker: bool, entered: Vec<bool>) -> bool needs { std.os.Libc } {
++priv fn capture_native_rows(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds: Vec<std.sys.Command>, outputs: Vec<std.sys.BytesOutput>, worker: bool, entered: Vec<bool>, intel_lanes: Vec<bool> = []) -> bool needs { std.os.Libc } {
+     let path = blood.drive_core.env_text("BLOOD_DEV_CAPTURE")
+     if path == "" || !blood.drive_core.dev_capture_process() { return true }
+     if !blood.drive_core.dev_stats_path_ok(path) { return false }
+@@ -807,7 +807,10 @@ priv fn capture_native_rows(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmd
+         let name = std.enc.hex_str(std.bytes.of_str(names[i]))
+         for at in first..first + size {
+             let r = outputs[at]
+-            let lane = if entered.len() != 0 {
++            let lane = if intel_lanes.len() != 0 {
++                if intel_lanes.len() != outputs.len() { return false }
++                if intel_lanes[at] { "jit" } else { "exec" }
++            } else if entered.len() != 0 {
+                 if entered[at] { "x64" } else { "companion" }
+             } else if worker && case_isolated(cmds[at]) { "jit" } else { "exec" }
+             let argv = std.text.join(cmds[at].args, ",")
+@@ -1209,6 +1212,29 @@ priv fn native_window_req(
+             if !blood.drive_core.dev_stats_write_runner(path, line, append) { fail NativeWindowFault.Incomplete }
+         }
+         raw = reply.outputs
++    } else if jit is .Some(.MacX64(plan)) {
++        if !std.sys.allows_native_spawn() || (require && batch_has_host(cmds)) { fail NativeWindowFault.Incomplete }
++        let off: u64 = 0u64
++        let lanes: Vec<bool> = []
++        while off < armed.len() {
++            let left = armed.len() - off
++            let count = if left > 256u64 { 256u64 } else { left }
++            let sub: Vec<std.sys.Command> = [armed[off+k].clone() for k in 0..count]
++            for k in 0..count { if require && cmds[off+k].env.is_none() { fail NativeWindowFault.Incomplete } }
++            let begin = std.rt.monotonic_ns()
++            let answer = provide { std.sys.SystemFs, std.sys.SystemProcess } { intel_run_selected_leased(plan,sub,jobs,gib_per_worker,require) }
++            match answer {
++                .Declined(why) | .Failed(why) => { let _ = try std.os.eprint("Intel selected test: $why\n"); fail NativeWindowFault.Incomplete },
++                .Ran(rows) => {
++                    if rows.rows.len() != count || !intel_stats(rows,std.rt.monotonic_ns()-begin) { fail NativeWindowFault.Incomplete }
++                    for row in rows.rows { raw.push(row.clone()); lanes.push(rows.jit) }
++                },
++            }
++            off += count
++        }
++        if raw.len() != cmds.len() || !capture_native_rows(names,plans,cmds,raw,false,[],lanes) { fail NativeWindowFault.Incomplete }
++        let outputs = outputs_from_capture(raw) ?? fail NativeWindowFault.Incomplete
++        return captured_cases_from(outputs,consume_test_done_paths(mut done_paths))
+     } else if jit is .Some(.Arm64(image)) {
+         let any_host = batch_has_host(armed)
+         if any_host && require {
