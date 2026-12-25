@@ -1,0 +1,105 @@
+/// Bounded, target-verified emitter half of the full source witness. No synthetic demo body,
+/// symbols, std or provider callbacks. The real native CLI remains the release acceptance.
+namespace blood.emit;
+priv struct StarterPublishFault { why:str }
+priv fn sp_bad(s:str) -> StarterPublishFault { StarterPublishFault { why:s.clone() } }
+priv fn sp_write(base:str,name:str,bytes:Vec<u8>) needs { std.sys.Fs } fails { StarterPublishFault } {
+    std.sys.Fs.write("$base/$name",bytes) ?? fail sp_bad("write $name")
+}
+priv fn sp_publish(base:str,store:str,key:str,clang:str) needs { std.sys.Fs, std.os.Libc } fails { StarterPublishFault,EmitFault,blood.dev.Fallback,blood.dev.BackendFault } {
+    let (prog,link) = try { blood.query.starter_restore_program("$base/query",store,key)? } catch { blood.query.StarterRestoreFault { why } => fail sp_bad(why) }
+    let .Main { entry } = link.request.roots else { fail sp_bad("not original Main") }
+    let .Main(main_id) = dev_roots(prog)? else { fail sp_bad("not direct Main") }
+    if link.request.target != prog.target || !(dev_program_backend(prog.target) is .Some(.MacX64)) || !(prog.rt_mode is .Program) { fail sp_bad("wrong real projection target") }
+    let sources = Map.new<blood.link.UnitId,compiler.UnitSource>()
+    let rows=Map.new<str,blood.Hash>()
+    let dir=DevDirectory { provider:selection_provider(link) }
+    let stamp_buf: Vec<u8> = []
+    let hasher=std.hash.Blake3.derive_key_from_cv(DEV_BODY_CV)
+    for row in link.units {
+        let stamp=selected_stamp_into_with(row,sources,mut stamp_buf,mut hasher)
+        dir.bodies.insert(row.memo,DevBody { symbol:"",owner:row.owner.clone(),stamp,signature:row.signature,uses:0 })
+        if row.name.pkg=="demo" && row.name.ns=="demo" {
+            let label=blood.ingest.vis_label(row.name.label)
+            if label=="main" || label=="greet" {
+                if rows.contains(label) { fail sp_bad("duplicate source function") }
+                if label=="main" && (blood.query.as_lineage(row.key.id)!=entry || row.memo!=main_id) {fail sp_bad("different app") }
+                rows.insert(label.clone(),row.memo)
+            }
+        }
+    }
+    if dir.bodies.len()!=link.units.len() || rows.len()!=2u64 {fail sp_bad("incomplete source selection")}
+    let start=std.rt.monotonic_ns()
+    let pre=dev_closure_labels_with(prog,.None)?
+    let planned=std.rt.monotonic_ns()
+    let checked=dev_checked_closure(prog,move pre)?
+    if checked.decline!="" {fail sp_bad(checked.decline)}
+    let verified=std.rt.monotonic_ns()
+    let cc=dev_provider_cc(clang,prog.target)?
+    let self_path=(try std.os.self_path()).ok() ?? fail sp_bad("self path")
+    let me=std.sys.Fs.read_regular_bounded_nofollow(self_path,536870912u64) ?? fail sp_bad("cannot identify real emitter")
+    let id=BinaryIdentity.from_self_bytes(me.into_vec(), "")?
+    let bundle=dev_bundle_summary(prog)
+    let work="$base/provider-work"
+    std.sys.Fs.make_dir_all(work.clone()) ?? fail sp_bad("create working dir")
+    let (_,inp,_,_)=emit_build_direct_input(move prog,.Dev,clang,cc,work,id.emitter,1u64,.None)?
+    // No global caches or external Layer-1 are consulted by this isolated check.
+    inp.host_cache_access=.ReadOnly
+    let project=dev_project_checked(bundle,move checked,move inp,move sources,.SelectionClosed,mut dir,start,planned,verified)?
+    if project.objects.len()<2u64 || !(project.request.source.rt.mode is .Program) || project.request.source.rt.target!="x86_64-apple-darwin" {fail sp_bad("wrong Program result")}
+    for label in ["main","greet"] {
+        let memo=rows.get_cloned(label) ?? fail sp_bad("lost original row")
+        let entry=dir.bodies.get_cloned(memo) ?? fail sp_bad("source row missing")
+        if entry.symbol=="" {fail sp_bad("$label was diverted to provider/LLVM")}
+        let any=0u64
+        for obj in project.objects {
+            if obj.symbols.len()>0u64 && obj.symbols[0].name==entry.symbol {
+                any+=1u64
+                if !(obj.target is .X86_64) || obj.text.len()<2u64 {fail sp_bad("no app machine body")}
+                sp_write(base,"$label.cold.objpack",blood_core.packed(obj))?
+                let bytes=(try compiler.macho64_object_bytes(obj)).ok() ?? fail sp_bad("Mach-O rejected real cold $label")
+                sp_write(base,"$label.cold.o",bytes)?
+            }
+        }
+        if any!=1u64 {fail sp_bad("app $label not uniquely in the actual native partition")}
+        std.os.print("$label ${entry.symbol}\n") ?? ()
+    }
+    sp_write(base,"directory.pack",blood_core.packed(dir))?
+    sp_write(base,"objects.pack",blood_core.packed(project.objects))?
+    let req=move project.request
+    sp_write(base,"runtime.pack",blood_core.packed(req.source.rt))?
+    sp_write(base,"edges.pack",blood_core.packed(req.source.edges))?
+    sp_write(base,"helpers.pack",blood_core.packed(req.source.helpers))?
+    sp_write(base,"dependencies.pack",req.source.dependencies.clone())?
+    sp_write(base,"link-args.pack",blood_core.packed(req.source.link_args))?
+    let prov=blood.dev_arm64.provision(req.cache,move req.source,req.clang,req.toolchain,req.workers,req.native_pin)?
+    let pin=dev_intel_pin(prov.dir,req.clang) ?? fail sp_bad("cannot identify real provider / compiler tool")
+    sp_write(base,"provider.pin",blood_core.packed(pin))?
+    sp_write(base,"provider.exports",blood_core.packed(prov.exports))?
+    let ptxt=std.bytes.of_str(prov.dir)
+    std.sys.Fs.write_atomic("$base/provider.path",ptxt.view_of()) ?? fail sp_bad("provider path")
+    let image=blood.dev_arm64.publish_intel_objects(project.objects,prov,"$base/app.macho")?
+    if image.size()<4096u64 || image.path()!="$base/app.macho" {fail sp_bad("empty or unpublished app")}
+    std.os.print("actual source Program: ${link.units.len()} units; ${project.objects.len()} direct; ${prov.exports.len()} provider exports; ${image.size()} signed-image bytes\n") ?? ()
+}
+pub fn starter_publish_main()->u8 {
+    provide { std.sys.Host,std.os.Libc } {
+        let mode=std.sys.Env.var("BLOOD_STARTER_MODE") ?? "main"
+        if mode == "test" {return starter_lower_test()}
+        if mode == "test-publish" {return starter_publish_full_test()}
+        let base=std.sys.Env.var("BLOOD_STARTER_OUT") ?? return 2u8
+        let store=std.sys.Env.var("BLOOD_STARTER_STORE") ?? return 2u8
+        let key=std.sys.Env.var("BLOOD_STARTER_KEY") ?? return 2u8
+        let cc=std.sys.Env.var("BLOOD_STARTER_CC") ?? return 2u8
+        try { sp_publish(base,store,key,cc)?; 0u8 } catch {
+            StarterPublishFault { why } => { std.os.eprint("actual-source publish refused: $why\n") ?? (); 1u8 }
+            blood.dev.Fallback { reason } => {std.os.eprint("source projection declined: $reason\n") ?? (); 1u8}
+            blood.dev.BackendFault.InvalidIr(reason) => {std.os.eprint("invalid provider: $reason\n") ?? (); 1u8}
+            blood.dev.BackendFault.Io(reason) => {std.os.eprint("provider io: $reason\n") ?? (); 1u8}
+            blood.dev.BackendFault.Unsupported(reason) => {std.os.eprint("provider unsupported: $reason\n") ?? (); 1u8}
+            blood.dev.BackendFault.LayoutOverflow(reason) => {std.os.eprint("provider geometry: $reason\n") ?? (); 1u8}
+            EmitFault.BodyGap { item,reason } => {std.os.eprint("$item: $reason\n") ?? (); 1u8}
+            _ => {std.os.eprint("source-publish compiler error\n") ?? (); 1u8}
+        }
+    }
+}

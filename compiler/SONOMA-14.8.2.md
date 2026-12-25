@@ -9,6 +9,23 @@ records the same product/build. These are local OS identity checks, not hardware
 attestation. No self-hosted runner, persistent credentials, OS reinstall, release
 publication, or user data collection is required by the gate.
 
+## Ready verified transfer for the 32-patch candidate
+
+The pinned producer [completed successfully](https://github.com/fassivemruzzfan/native-kit/actions/runs/51806805240).
+Download the [original Actions transfer ZIP](https://github.com/fassivemruzzfan/native-kit/actions/runs/51806805240/artifacts/17859710162) from an already signed-in GitHub browser (or transfer that exact ZIP from another device). Its published SHA256 is `3352317b1c2438354cd4eb408bebd644503b7575858e261de08f2a4342e9d28a`, 165,734,447 bytes. The source tree is `c01988f3775b52c1413eac1387fc2f089a0ba217`. No GitHub token or runner registration is needed by the launcher. Actions artifacts expire; this link is a bootstrap input, **not a runnable compiler release**.
+
+With the prerequisites below already installed on the actual Intel Sonoma Mac, use the public fork's local launcher:
+
+```sh
+git clone https://github.com/fassivemruzzfan/native-kit
+cd native-kit
+bash compiler/qualify-native-kit-14.8.2.sh "/path/to/the-downloaded-transfer.zip"
+```
+
+The launcher also accepts the auto-expanded folder or the original inner tar with its adjacent SHA256SUMS.txt. It clones the public repository into a new private folder, selects gate revision `ff9ceb03d28fa0de2a2c8109522a38b7a8a312fc`, verifies its compiler patches match producer `80e348da1891603099b9e566b3be628bd81874c0`, and checks the receiver's actual archive bytes before building. It never uploads local logs, installs tools, changes the OS, or publishes a release.
+
+## General/manual qualification instructions
+
 On that Mac use a full checkout of the commit you want to test. Install the
 working build/test prerequisites before starting (see the [exact compatible toolchain](SONOMA-1482-TOOLCHAIN.md)): Apple developer tools with
 Clang/Swift and a macOS SDK, Python 3, Git, Bash, make, jq, Node with executable

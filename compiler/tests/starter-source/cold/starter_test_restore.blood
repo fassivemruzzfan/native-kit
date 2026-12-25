@@ -1,0 +1,39 @@
+/// Offline, test-only, exact-head Test snapshot consumer. A v4 or unbound snapshot is rejected.
+namespace blood.query;
+pub struct StarterTestRestoreFault { pub why: str }
+priv fn str_bad(s: str) -> StarterTestRestoreFault { StarterTestRestoreFault { why: s.clone() } }
+
+pub fn starter_restore_test_program(dir: str, store: str, key: str) -> (ClosedBundle,LinkInputs) needs { std.sys.Fs, std.os.Libc } fails { StarterTestRestoreFault } {
+    if key.len() != 64u64 { fail str_bad("bad manifest key") }
+    for i in 0u64..64u64 {
+        let b = key.byte(i)
+        if !((b>=48u8 && b<=57u8)||(b>=97u8 && b<=102u8)) { fail str_bad("noncanonical manifest key") }
+    }
+    let owner = (try blood.store_v2.recover_tip(store)).ok() ?? fail str_bad("cannot open original source store")
+    let seal = (try read_index(dir,.Selection)).ok() ?? fail str_bad("invalid exact-version compiler seal")
+    if !(seal.opened.state is .Clean) || seal.bad != 0u64 || seal.pending != 0u64 || seal.unverified_roots || CacheStamp.of(owner) != seal.pin { fail str_bad("noncurrent real source seal") }
+    let (pd,ords) = (try seal.open_packs(dir)).ok() ?? fail str_bad("cannot verify source pack")
+    let cache = Cache { pack_dir:pd, ordinals:ords, pin:seal.pin, library:seal.library, parent:.Some(seal), image:.Some(seal.image), mode:.Incremental, cache_cap_bytes:16777216u64 }
+    defer { cache.close() }
+    let (manifest,md) = close_read_manifest_with_digest(close_manifest_path(dir,key)) ?? fail str_bad("real current-format close manifest unavailable")
+    if manifest.seal != close_seal_ref(seal) || manifest.units.len()==0u64 || manifest.units.len()>65536u64 || manifest.total_units!=manifest.units.len()+1u64 || manifest.dispatch_hash.is_none() {fail str_bad("manifest does not exactly match sealed Test")}
+    let .Tests {cases,dispatch_unit}=manifest.entry else {fail str_bad("not Test")}
+    if cases.len()!=1u64 || dispatch_unit>=manifest.total_units || manifest.request.target!="x86_64-apple-darwin" {fail str_bad("wrong test count, dispatch or target")}
+    let lineage=cases[0].lin
+    // QuerySession.selected_root maps the admitted .Test product to .Link for storage.
+    let p=member_product(as_id(lineage),.Link)
+    if close_cache_key(p,manifest.request,manifest.target_digest,manifest.std_meta_seen,seal,.Selection)!=key {fail str_bad("bad target + source + roots digest")}
+    let src=(try cached_facet(mut cache,seal.domains,output_key(p,.LinkInputs))).ok() ?? fail str_bad("no sealed original link")
+    let .Ready(bytes)=src.answer else {fail str_bad("link unsettled")}
+    let li=(try unpack_link_inputs_within(bytes.view_of(),QUERY_UNPACK_LIMIT)).ok() ?? fail str_bad("incompatible link schema")
+    if !(li.request.roots is .Tests {tests} && tests.len()==1u64 && tests[0]==lineage) || li.cases.len()!=1u64 || li.cases[0].test_def!=lineage || blood_core.packed(li.request) != blood_core.packed(manifest.request) {fail str_bad("link and manifest select separate tests")}
+    let wave=Wave { domains:seal.domains, parameters:Map.new() }
+    let env=DeltaSnapshotEnv { pin:owner.owner(), link:p, disk_dir:dir, writable:false, index_kind:.Selection, replayed_from:.Some(seal.pin) }
+    let header=DeltaSnapshotHeader { seal, std_trusted:false, key:key.clone(), dispatch_unit:.Some(dispatch_unit), manifest_digest:md }
+    let corrupt=false
+    let (program,write)=close_try_delta_snapshot_body(mut owner,mut cache,mut wave,li,env,move header,mut manifest,mut corrupt) ?? fail str_bad("could not reopen every original checked bucket")
+    if corrupt || write is .Some || !(program.entry is .Tests {cases:restored,dispatch_unit:di} && restored.len()==1u64 && di==dispatch_unit && restored[0].lin==lineage && di<program.units.len() && program.units[di].content==blood.link.dispatch_hash([restored[0].run_id])) || program.target != "x86_64-apple-darwin" || !(program.rt_mode is .Program) || !((try owner.current_on_disk()).ok() ?? false) || CacheStamp.of(owner)!=seal.pin {fail str_bad("source changed or invalid full snapshot")}
+    let key2=(try read_index(dir,.Selection)).ok() ?? fail str_bad("lost original seal")
+    if key2!=seal {fail str_bad("original root changed during read")}
+    (move program,move li)
+}
