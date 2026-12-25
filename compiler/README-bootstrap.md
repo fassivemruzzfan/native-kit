@@ -94,8 +94,9 @@ and warm-cache assertions before uploading it.
 
 **Verification scope.** GitHub retired its macOS 14 hosted runner in November 2026
 ([official notice](https://github.com/actions/runner-images/issues/13518)).
-The standard `macos-15-intel` job tests native Intel execution and verifies Mach-O architecture and
-macOS 14.0 deployment/load-command metadata. This is not execution on Sonoma 14.0: a separate run
-of the same native scripts and native-kit integration suite on a real macOS 14.0 Intel system is needed.
+Automatic builds use `macos-26-intel`. Manual runs can also select `macos-15-intel`.
+Both jobs test native Intel execution and verify Mach-O architecture and macOS 14.0
+deployment metadata. To verify a specific Sonoma version, run the same native scripts
+and Native Kit integration suite on an Intel Mac running that version.
 The AR/IR/cross-build receipt alone is not the native-runtime proof. No private secrets or self-hosted
 runners are used on untrusted public PRs.

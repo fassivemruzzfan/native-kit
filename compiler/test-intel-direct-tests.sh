@@ -45,17 +45,22 @@ grep -q ' mode=warm ' stats
 (
     unset BLOOD_NO_VERDICT_CACHE BLOOD_DEV_CAPTURE BLOOD_DEV_STATS
     run_cached() {
-        "$BLOOD_COMPILER" --db "$tmp/db" --json test --engine native --exact -k demo.greets >result
+        # Only Auto reads and writes verdicts. Explicit --engine native revokes on failure only.
+        "$BLOOD_COMPILER" --db "$tmp/db" --json test --exact -k demo.greets >result
+    }
+    check_result() {
+        jq -e "$1" result >/dev/null || { cat result >&2; return 1; }
     }
     run_cached
+    check_result '.ok and .executed == 1 and .cached == 0 and .choices[0].engine == "native"'
     run_cached
-    jq -e '.ok and .cached == 1' result >/dev/null
+    check_result '.ok and .executed == 0 and .cached == 1'
     unset BLOOD_EXPERIMENTAL_MACX64_DIRECT
     if run_cached; then
         echo 'strict JIT reused a verdict with Intel direct execution disabled' >&2
         exit 1
     fi
-    jq -e '.ok == false and .cached == 0 and .refused == 1' result >/dev/null
+    check_result '.ok == false and .cached == 0 and .refused == 1'
 )
 cp demo/main.blood original
 sed 's/== "hello from demo/== "hello from fail/' original >demo/main.blood
