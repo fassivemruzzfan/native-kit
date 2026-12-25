@@ -58,13 +58,31 @@ class Controls(unittest.TestCase):
             return {}
         with patch.object(W,'phase',phase),patch.object(W,'pixels',return_value={}):
             W.exercise('fixture',{},Path('/unused'),{})
-        self.assertEqual([mode for mode,_ in calls],['session','write','read','other','ephemeral','remove','remove'])
+        self.assertEqual([mode for mode,_ in calls],['session','write','read','other','ephemeral',
+                         'remove','after-remove','remove','remove'])
+        self.assertEqual(calls[5][1], (calls[1][1][1],))  # delete the exact writer
+        self.assertEqual(calls[6][1], calls[1][1])  # same origin, profile and token
         roles=calls[1:5]
         self.assertEqual(len({a[0] for _,a in roles}),1) # same exact origin
         self.assertEqual(len({a[2] for _,a in roles}),1) # same exact marker
         ids=[a[1] for _,a in roles]
         self.assertEqual(ids[0],ids[1]); self.assertNotEqual(ids[0],ids[2]); self.assertEqual(ids[3],'-')
         self.assertEqual([a[0] for _,a in calls[-2:]], [ids[0],ids[2]])
+
+    def test_successful_no_op_removal_fails_and_still_cleans_both(self):
+        modes=[]
+        def leaking(exe,env,mode,*args):
+            modes.append(mode)
+            if mode == 'after-remove':
+                raise ValueError('old marker survived')
+            return {}  # includes apparently successful deletion callback
+        steps={}
+        with patch.object(W,'phase',leaking),patch.object(W,'pixels',return_value={}):
+            with self.assertRaisesRegex(ValueError,'old marker'):
+                W.exercise('fixture',{},Path('/unused'),steps)
+        self.assertEqual(modes[-4:],['remove','after-remove','remove','remove'])
+        self.assertNotIn('reopened-without-marker',steps)
+        self.assertIn('cleanup-2',steps)
 
     def test_negative_profiles_abort_and_preserve_primary_error(self):
         modes=[]

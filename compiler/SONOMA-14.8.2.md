@@ -81,7 +81,11 @@ requires the [current user's logged-in Quartz console session](https://developer
 loads only a generated loopback page in a transparent window, checks that this
 window does not take focus, decodes its red/blue PNG independently, and checks
 a committed IndexedDB marker after restarting the host. A second fresh named
-profile and an ephemeral one must not see it. The check deletes only its own
+profile and an ephemeral one must not see it. The check removes the writer and
+reopens that same test UUID at the same origin in a fresh process: its marker
+must now be absent. Both temporary profiles are then removed. Each removal
+initializes WebKit with an ephemeral configuration without opening a window or
+enumerating profiles. The check deletes only its own
 random [WebKit named data stores](https://webkit.org/blog/14423/building-profiles-with-new-webkit-api/)
 and does not ask for screen-recording access, open another app's windows, or
 inspect login data. Run it separately on the target with:
