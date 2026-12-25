@@ -9,7 +9,11 @@ records the same product/build. These are local OS identity checks, not hardware
 attestation. No self-hosted runner, persistent credentials, OS reinstall, release
 publication, or user data collection is required by the gate.
 
-## Ready verified transfer for the 32-patch candidate
+## Current Devin branch: 38-patch compiler
+
+For `devin/1798141856-intel-sonoma`, follow [the Devin transfer and exact-host procedure](DEVIN-14.8.2-TRANSFER.md). The [branch-only producer](https://github.com/fassivemruzzfan/native-kit/actions/runs/51814991683) builds the complete upstream compiler to Darwin IR at commit `19b03a34d480bfd78d245d14f05a76490e5277c0`. Its 38 ordered patches reconstruct Blood tree `6c769c8e5b8f81d2bc5af33158205bf2e889ad6b`. Give the receiver the reviewed, complete later Devin gate SHA with `--qualify-commit` when using qualification fixes. A selection is accepted only if all compiler/IR inputs match.
+
+## Historical main transfer: 32 patches, not the Devin port
 
 The pinned producer [completed successfully](https://github.com/fassivemruzzfan/native-kit/actions/runs/51806805240).
 Download the [original Actions transfer ZIP](https://github.com/fassivemruzzfan/native-kit/actions/runs/51806805240/artifacts/17859710162) from an already signed-in GitHub browser (or transfer that exact ZIP from another device). Its published SHA256 is `3352317b1c2438354cd4eb408bebd644503b7575858e261de08f2a4342e9d28a`, 165,734,447 bytes. The source tree is `c01988f3775b52c1413eac1387fc2f089a0ba217`. No GitHub token or runner registration is needed by the launcher. Actions artifacts expire; this link is a bootstrap input, **not a runnable compiler release**.
