@@ -6,6 +6,9 @@ on:
       - '.github/workflows/sonoma-toolchain-control.yml'
       - 'compiler/check_sonoma_toolchain.py'
       - 'compiler/test_check_sonoma_toolchain.py'
+      - 'compiler/check_webkit_runtime.py'
+      - 'compiler/test_check_webkit_runtime.py'
+      - 'tests/webkit_runtime.m'
       - 'runtime/native/**'
       - 'runtime/package.blood'
       - 'tests/ci/media-tools/**'
@@ -49,10 +52,17 @@ jobs:
           python3 -B compiler/test_check_sonoma_toolchain.py -v
           python3 -B tests/ci/media-tools/test_install.py -v
           python3 -B compiler/check_sonoma_toolchain.py --report "$RUNNER_TEMP/toolchain-probes.json"
-      - name: Save prerequisite receipt, including failed stage
+      - name: Run the independent WebKit host control (not Sonoma proof)
+        run: |
+          set -euo pipefail
+          python3 -B compiler/test_check_webkit_runtime.py -v
+          python3 -B compiler/check_webkit_runtime.py --other-intel-smoke --report "$RUNNER_TEMP/webkit-runtime.json"
+      - name: Save prerequisite receipts, including failed stage
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xcode-16-2-intel-non-sonoma-control
-          path: ${{ runner.temp }}/toolchain-probes.json
+          path: |
+            ${{ runner.temp }}/toolchain-probes.json
+            ${{ runner.temp }}/webkit-runtime.json
           if-no-files-found: warn

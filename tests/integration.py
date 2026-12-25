@@ -4,6 +4,9 @@ import contextlib
 import functools
 import http.server
 import json
+import os
+import select
+import time
 import platform
 from pathlib import Path
 import struct
@@ -31,13 +34,46 @@ def center_gray(image):
     return pixel[0]
 
 
+class ReplyLines:
+    """Bounded JSON-line reads even if a native callback never replies, or stalls mid-line."""
+    def __init__(self, stream):
+        self.fd = stream.fileno()
+        self.pending = bytearray()
+
+    def read(self, label, timeout=60):
+        end = time.monotonic() + timeout
+        search = 0
+        while True:
+            newline = self.pending.find(b'\n', search)
+            if newline != -1:
+                line = self.pending[:newline]
+                del self.pending[:newline+1]
+                return json.loads(line)
+            remaining = end - time.monotonic()
+            if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
+                raise TimeoutError(f'{label}: no complete MCP response within {timeout}s')
+            search = len(self.pending)
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                raise EOFError(f'{label}: MCP exited before a complete response')
+            self.pending.extend(chunk)
+
+
 class Server:
     def __enter__(self):
         self.process = subprocess.Popen(['build/bnk', 'mcp'], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.lines = ReplyLines(self.process.stdout)
+        try:
+            return self.start()
+        except BaseException:
+            self.stop(abort=True)
+            raise
+
+    def start(self):
         self.count = 0
         self.process.stdin.write('bad\n')
         self.process.stdin.flush()
-        assert json.loads(self.process.stdout.readline())['error']['code'] == -32700
+        assert self.lines.read('initial parse error')['error']['code'] == -32700
         assert self.rpc('initialize', {'protocolVersion':'2025-06-18'})['protocolVersion'] == '2025-06-18'
         self.process.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
         assert self.rpc('ping') == {}
@@ -46,15 +82,35 @@ class Server:
         self.used = set()
         return self
 
-    def __exit__(self, *_):
-        self.process.stdin.close()
-        assert self.process.wait(timeout=10) == 0
+    def stop(self, abort):
+        try:
+            if abort and self.process.poll() is None:
+                self.process.kill()
+            try:
+                self.process.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                status = self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
+                if not abort:
+                    raise
+            else:
+                if not abort and status:
+                    raise RuntimeError(f'MCP exited with status {status}')
+        finally:
+            self.process.stdout.close()
+
+    def __exit__(self, kind, *_):
+        self.stop(abort=kind is not None)
 
     def rpc(self, method, params=None):
         self.count += 1
         request = dict(jsonrpc='2.0', id=str(self.count), method=method, params=params or {})
         print(json.dumps(request), file=self.process.stdin, flush=True)
-        reply = json.loads(self.process.stdout.readline())
+        reply = self.lines.read((params or {}).get('name', method))
         assert reply['id'] == request['id'] and 'result' in reply, reply
         return reply['result']
 
