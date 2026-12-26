@@ -99,6 +99,13 @@ class GateLineage(unittest.TestCase):
         for target in (self.source,self.sdk,self.gate,self.manifest):
             receiver.checked_target(self.repo,self.source,target,self.manifest,self.env)
 
+    def test_native_gate_requires_webkit_cleanup_fix(self):
+        with patch.object(receiver, "WEBKIT_CLEANUP_FIX", self.gate):
+            receiver.checked_target(self.repo, self.source, self.source, self.manifest, self.env)
+            with self.assertRaisesRegex(ValueError, "predates the Sonoma WebKit cleanup fix"):
+                receiver.checked_target(self.repo, self.source, self.source, self.manifest, self.env, native=True)
+            receiver.checked_target(self.repo, self.source, self.manifest, self.manifest, self.env, native=True)
+
     def test_not_a_target_on_the_official_tip_or_before_producer(self):
         with self.assertRaisesRegex(ValueError,"descend"):
             receiver.checked_target(self.repo,self.source,self.base,self.manifest,self.env)

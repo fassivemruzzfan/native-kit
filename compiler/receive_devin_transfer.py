@@ -19,6 +19,7 @@ JOB = "Export and verify Devin Intel IR"
 UPSTREAM = "932e591be5ac93db64bb9fdc52c7ca8322485431"
 TAR = "blood-x86_64-ir.tar.gz"
 REPO_URL = "https://github.com/" + REPO + ".git"
+WEBKIT_CLEANUP_FIX = "2123c175fdfef64397f7f7fd4d124ca7fef1c9e9"
 IR_INPUTS = (".gitattributes", ".gitmodules", WORKFLOW, ".github/sonoma-transfer/verify.py",
              "compiler/bootstrap.sh", "compiler/source-receipt.py", "compiler/patches",
              "compiler/host-projection")
@@ -80,7 +81,7 @@ def git_env(home):
     return env
 
 
-def checked_target(repo, source, target, branch_tip, env):
+def checked_target(repo, source, target, branch_tip, env, *, native=False):
     # All three are immutable objects. branch_tip came from our fresh HTTPS
     # clone of the allowlisted repo+branch, never from the caller's origin.
     for sha in (source, target, branch_tip):
@@ -91,9 +92,13 @@ def checked_target(repo, source, target, branch_tip, env):
     require(check("merge-base", "--is-ancestor", target, branch_tip), "qualification source is not on the trusted Devin branch")
     require(check("diff", "--no-ext-diff", "--quiet", "--exit-code", source, target, "--", *IR_INPUTS),
             "qualification changes compiler/IR-producing inputs; obtain a new Actions transfer")
+    if native:
+        require(check("merge-base", "--is-ancestor", WEBKIT_CLEANUP_FIX, target),
+                "qualification checkout predates the Sonoma WebKit cleanup fix; "
+                "use --qualify-commit with a compatible fixed gate or obtain a new Actions transfer")
 
 
-def prepare(archive, work, source, provenance, target=None):
+def prepare(archive, work, source, provenance, target=None, *, native=False):
     repo = Path(__file__).resolve().parents[1]
     require(work != repo and repo not in work.parents, "use a new work directory outside the checkout")
     require(archive.is_file() and not archive.is_symlink(), "supply the original, regular Actions ZIP")
@@ -108,7 +113,7 @@ def prepare(archive, work, source, provenance, target=None):
     tip = subprocess.check_output(["git", "-C", str(kit), "rev-parse", "refs/remotes/origin/" + BRANCH],
                                   env=env, text=True).strip()
     target = target or source
-    checked_target(kit, source, target, tip, env)
+    checked_target(kit, source, target, tip, env, native=native)
     gate = kit
     if target != source:
         gate = work/"gate-kit"
@@ -158,7 +163,8 @@ def main():
         require(re.fullmatch(r"[0-9a-f]{40}", a.qualify_commit), "qualification commit must be a full SHA")
     provenance = metadata(a.source, a.run, a.artifact)
     work = a.work.expanduser().resolve()
-    kit, tar, summary = prepare(a.zip.expanduser().absolute(), work, a.source, provenance, a.qualify_commit)
+    kit, tar, summary = prepare(a.zip.expanduser().absolute(), work, a.source, provenance,
+                                a.qualify_commit, native=not a.verify_only)
     print(f"Verified Linux IR only: {summary['patch_count']} patches, {summary['shards']} shards; "
           f"tree {summary['patched_git_tree']}. No Sonoma runtime has qualified yet.", flush=True)
     if not a.verify_only:
