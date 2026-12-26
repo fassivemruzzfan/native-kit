@@ -12,7 +12,9 @@ import subprocess
 import sys
 
 from intel_acceptance import GateError, read_host, require
-from sonoma_corpus import compiler_suite_result, corpus_plan, qualify_load
+from sonoma_corpus import compiler_suite_result, corpus_plan, qualify_staged_then_full
+from qualification_checkpoint import (run_stage, write_prefix, verify_prefix, write_load_checkpoint,
+                                      write_suite_checkpoint, read_stage, atomic_json)
 
 
 def sha256(path):
@@ -100,14 +102,10 @@ def qualify(transfer, out, host):
     kit = out/"kit"; start = now()
     ledger = []
     def stage(label, cmd, *, cwd=None, extra=None, json_out=False):
-        directory = logs/label; directory.mkdir(mode=0o700)
-        print(f"[{now()}] {label}; log: {directory}", flush=True)
-        with (directory/"stdout").open("xb") as stdout, (directory/"stderr").open("xb") as stderr:
-            rc = subprocess.run([str(x) for x in cmd], cwd=cwd or out, env=dict(env, **(extra or {})),
-                                stdout=stdout, stderr=stderr).returncode
-        (directory/"exit-code").write_text(str(rc) + "\n")
-        require(rc == 0, f"{label} failed with exit {rc}; {directory}; no qualification issued")
-        ledger.append(dict(stage=label, ended_at=now(), stdout=sha256(directory/"stdout"), stderr=sha256(directory/"stderr")))
+        directory = logs/label
+        row = run_stage(logs, label, cmd, cwd or out, dict(env, **(extra or {})))
+        require(row["exit_code"] == 0, f"{label} failed with exit {row['exit_code']}; {directory}; no qualification issued")
+        ledger.append(row)
         if json_out:
             with (directory/"stdout").open() as f:
                 return json.load(f)
@@ -115,7 +113,7 @@ def qualify(transfer, out, host):
     stage("pin-fork-commit", ["git", "-C", kit, "checkout", "--detach", rev])
     here = kit/"compiler"
     # The orchestrator itself must be the committed one, not a modified wrapper claiming HEAD.
-    for script in ("qualify_sonoma_1482.py", "qualify_selected_intel.py", "intel_acceptance.py", "sonoma_corpus.py", "sonoma-corpus.json"):
+    for script in ("qualify_sonoma_1482.py", "qualify_selected_intel.py", "intel_acceptance.py", "sonoma_corpus.py", "sonoma-corpus.json", "qualification_checkpoint.py"):
         require((here/script).read_bytes() == (repo/"compiler"/script).read_bytes(), f"uncommitted gate: {script}")
     stage("preflight-xcode", ["/usr/bin/xcrun", "clang", "--version"])
     stage("preflight-sdk", ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"])
@@ -211,19 +209,40 @@ def qualify(transfer, out, host):
     src = build/"source"; db = out/"upstream-core-db"
     corpus = here/"sonoma-corpus.json"
     specs = corpus_plan(src, json.loads(corpus.read_text()))
-    source_env = {"BLOOD_STD_STORE": "0", "BLOOD_TEST_TIMEOUT_MS": "120000", "BLOOD_NO_VERDICT_CACHE": "1"}
+    # Only after every original inline/native prefix check succeeds, seal the
+    # actual previously executed stages and exact package/source evidence.
+    prefix_checkpoint = write_prefix(out, rev, host, transfer, ledger, artifacts, version, src, corpus, paths)
+    # A pinned upstream cache budget, not an engine, source or verdict override.
+    # 64 MiB limits decoded block/object payloads (not total compiler RSS).
+    source_env = {"BLOOD_STD_STORE": "0", "BLOOD_TEST_TIMEOUT_MS": "120000",
+                  "BLOOD_NO_VERDICT_CACHE": "1", "BLOOD_QUERY_CACHE_MB": "64"}
     base = [blood, "--db", db, "--json"]
+    require(not db.exists(), "corpus source database must be fresh")
+    staged = stage("upstream-core-source-stage", [*base, "load", "--stage-only", "."],
+                   cwd=src, extra=source_env, json_out=True)
+    # Separate process on the exact same database: stage-only is not a check.
     loaded = stage("upstream-core-source-load", [*base, "load", "."], cwd=src, extra=source_env, json_out=True)
-    fence = qualify_load(loaded)
-    suites = {}; compiler_identity = None
+    fence = qualify_staged_then_full(staged, loaded)
+    load_checkpoint = write_load_checkpoint(out, loaded, fence, ledger[-2:])
+    suite_checkpoints = {}
+    suites = {}; compiler_identity = None; direct_ids = set(); direct_names = set()
     for label, spec, flags in specs:
         doc = stage("upstream-"+label, [*base, "--frozen", "test", *flags, *spec["files"]],
                     cwd=src, extra=source_env, json_out=True)
         suites[label] = compiler_suite_result(doc, spec, fence, reaching="--all-reaching" in flags)
+        for choice in doc["choices"]:
+            if choice["depth"] == 0 and choice["reason"] == "Direct":
+                require(choice["id"] not in direct_ids and choice["name"] not in direct_names,
+                        "duplicate direct declaration across corpus selections")
+                direct_ids.add(choice["id"]); direct_names.add(choice["name"])
         if compiler_identity is None: compiler_identity = suites[label]["compiler_hash"]
         require(suites[label]["compiler_hash"] == compiler_identity, "upstream compiler identity changed between suites")
+        suite_checkpoints[label] = write_suite_checkpoint(out, label, spec, flags, suites[label], fence, ledger[-1])
     counts = {k: sum(s[k] for s in suites.values()) for k in ('direct','executed','executed_cases','transitive','skipped')}
-    counts.update(suites=suites, source_head=fence[0], manifest_sha256=sha256(corpus))
+    require(len(specs) == 15 and counts["direct"] == len(direct_ids) == len(direct_names) == 2544,
+            "incomplete exact direct corpus")
+    counts.update(suites=suites, source_head=fence[0], manifest_sha256=sha256(corpus),
+                  source_load_policy="separate-staged-ingest-and-full-check", query_cache_mb=64)
     # Bind the final report to its exact host, fork+patch source, input, binaries, outputs and logs.
     # It is an execution log, not a signed third-party attestation; earlier stages never write it.
     require(read_host() == host, "host identity changed during qualification")
@@ -242,12 +261,20 @@ def qualify(transfer, out, host):
     require(inner and "resident-assertion-once/children.tsv" in inner and
             "real-resident-cohort/backend.runner" in inner and "tape-replay-fails/stdout" in inner,
             "selected-test evidence missing before final publication")
+    require(sha256(out/prefix_checkpoint["path"]) == prefix_checkpoint["sha256"] and
+            sha256(out/load_checkpoint["path"]) == load_checkpoint["sha256"] and
+            all(sha256(out/ref["path"]) == ref["sha256"] for ref in suite_checkpoints.values()),
+            "durable checkpoint evidence changed before qualification")
+    for row in ledger: read_stage(out, row)
+    verify_prefix(out, transfer, host)
     write_distribution_sums(release, artifacts)
     stage("verify-shippable-download", ["/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS.txt"], cwd=release)
     report = dict(format="native-kit-sonoma-14.8.2-qualification-v1", started=start, ended=now(), host=host,
                   fork_commit=rev, compiler_source=json.loads(source.read_text()), compiler_version=version,
                   upstream_core_counts=counts, input={"name": transfer.name, "sha256": sha256(transfer)},
                   artifacts=artifacts, stages=ledger,
+                  checkpoints={"prefix":prefix_checkpoint,"source_load":load_checkpoint,
+                               "suites":suite_checkpoints},
                   selected_witness_sha256=inner, toolchain_probe_sha256=sha256(out/"toolchain-probes.json"),
                   webkit_runtime_sha256=sha256(out/"webkit-runtime.json"),
                   direct_program_imports_sha256=sha256(direct_imports),
@@ -255,8 +282,7 @@ def qualify(transfer, out, host):
                   paired_hot_reload_sha256=sha256(hot_report),
                   direct_policy="BLOOD_EXPERIMENTAL_MACX64_DIRECT=1; explicit acceptance only")
     # Incomplete/killed writes cannot leave a final success file.
-    pending = out/".qualification.pending"
-    pending.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n"); pending.rename(out/"qualification.json")
+    atomic_json(out/"qualification.json", report)
     print(f"Qualified {rev} on Intel macOS {host['version']} ({host['build']}); {out/'qualification.json'}")
 
 

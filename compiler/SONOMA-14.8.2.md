@@ -63,7 +63,21 @@ seals std, creates the release tarball and installs its exact bytes in a fresh
 prefix. It uses that installation for the C ABI and relocated-IR probes, the
 entire `make verify` SDK suite, exported SDK ZIP clients, direct-build cold/warm/
 patch/last-good and cache controls, selected tests, and the pinned upstream core
-compiler/ownership test selections. The compiler corpus loads the test-bearing upstream source once, then runs each suite on that exact frozen head. The current independent parser roster requires **2,544 direct declarations**: query 875, store 166, ARM/Intel Darwin backend 82, x64 backend 129, ownership 1,188, query-v2 driver 99, std core 4 and the upstream std service-wiring regression 1. Focused runs are split at file boundaries (up to 160 direct tests); only the upstream ownership run requests all reaching callers. Every required name and complete uncached observation is checked. Optional transitive foreign-OS exclusions are reported by the compiler. These are declarations whose bodies ran, not proof that OS/architecture-guarded assertions for a different platform ran on Intel.
+compiler/ownership test selections. The compiler corpus ingests the complete test-bearing source with
+`load --stage-only .` in a separate process, then performs a real ordinary full `load .`
+on that same fresh database and exact staged source fence. The stage-only receipt
+is not a source check. All 152 workspace packages must match, and full evaluation
+must have nonzero checked work without a seal hit. Both commands and frozen test
+invocations use the upstream `BLOOD_QUERY_CACHE_MB=64` decoded block/object cache
+budget; this does not cap total RSS, select tests, or change the default compiler
+engine. Each original suite then runs uncached on that exact frozen checked head. Use a fresh, durable private
+workspace outside the checkout (not an automatically purged temporary directory).
+Each executed stage now leaves its actual invocation, streams, exit status, and
+atomic result receipt; the successfully completed pre-corpus gates seal a separate
+prefix checkpoint, then the checked source and each passing original suite
+receive their own checkpoints. These are recovery evidence, not a completed
+native qualification. Only the final `qualification.json` after all original
+tests and package checks constitutes a full clean run. The current independent parser roster requires **2,544 direct declarations**: query 875, store 166, ARM/Intel Darwin backend 82, x64 backend 129, ownership 1,188, query-v2 driver 99, std core 4 and the upstream std service-wiring regression 1. Focused runs are split at file boundaries (up to 160 direct tests); only the upstream ownership run requests all reaching callers. Every required name and complete uncached observation is checked. Optional transitive foreign-OS exclusions are reported by the compiler. These are declarations whose bodies ran, not proof that OS/architecture-guarded assertions for a different platform ran on Intel.
 
 The installed compiler also builds an ordinary upstream `--export-rt` executable and two
 `--emit dylib --state-type app.State` plugin versions in both dev and release modes.
