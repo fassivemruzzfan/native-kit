@@ -19,6 +19,9 @@ Usage:
   bash compiler/bootstrap.sh link-ir IR_ARCHIVE WORK
      Intel macOS 14+: link transferred IR into a seed at
      WORK/transfer/blood-x86_64.tar.gz.
+  bash compiler/bootstrap.sh seed-intel COMPILER_ARCHIVE WORK
+     Intel macOS 14+: use a trusted, checksummed Intel compiler package to
+     compile a new seed from this checkout's patches, in WORK/transfer/.
   bash compiler/bootstrap.sh native SEED_ARCHIVE WORK
      Intel macOS 14+: seed -> self-build -> seal std store -> run clean-room
      compiler tests and install Blood + blood-dev at WORK/install.
@@ -181,6 +184,25 @@ case "$1" in
         (cd "$work/ir" && CC="$cc" JOBS="$BLOOD_JOBS" sh bootstrap.sh)
         pack_seed "$work/ir/blood0" "$work/ir/COMPILER-SOURCE.json"
         ;;
+    seed-intel)
+        [[ $# -eq 3 ]] || usage
+        intel_host
+        new_work "$3"
+        # The previous package is a build tool only. The seed must come from a
+        # fresh compile of the new tree, never a relabelled previous executable.
+        python3 -I -B "$here/install-intel.py" "$2" "$work/host"
+        host="$work/host/blood"
+        [[ $(cat "$work/host/UPSTREAM_REV") == "$REV" ]] || die "Intel host compiler uses a different upstream revision"
+        bash "$here/verify-macho.sh" "$host"
+        (cd "$work" && shasum -a 256 host/blood host/UPSTREAM_REV > HOST-SHA256SUMS.txt)
+        prepare_source
+        (cd "$boot" && BLOOD_TOOLCHAIN_AUTO=0 "$host" --db "$work/seed-db" \
+            build --opt 1 blood.drive.main -o "$work/blood-x86_64")
+        codesign --force --sign - --timestamp=none "$work/blood-x86_64"
+        codesign --verify --strict "$work/blood-x86_64"
+        "$work/blood-x86_64" --version
+        pack_seed "$work/blood-x86_64" "$work/COMPILER-SOURCE.json"
+        ;;
     native)
         [[ $# -eq 3 ]] || usage
         intel_host
@@ -224,6 +246,7 @@ case "$1" in
             "compiler/emit/emit_ir_macos_bundle_tests.blood|standalone macOS bundles select the native SDK" \
             "compiler/drive_core/toolchain/link_apple_tests.blood|macOS driver and direct links override a stale Homebrew Clang SDK" \
             "compiler/drive_core/toolchain/direct_ld_tests.blood|Darwin direct ld probes use the installed SDK" \
+            "compiler/dev_arm64/fault_tests.blood|spawn_worker_with_ino and channel lifecycle reject bad args and configure quiet env" \
             "compiler/dev_arm64/runtime_tests.blood|Intel Program provider links and module receipts" \
             "compiler/emit/dev_incremental_tests.blood|dev_lower_input and dev_stage_units inline leaves, record deps, and fail closed" \
             "compiler/comptime/wx_tests.blood|Darwin native comptime selects" \

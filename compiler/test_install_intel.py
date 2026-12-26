@@ -5,6 +5,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -48,6 +49,28 @@ class LocalInstallerTests(unittest.TestCase):
         sentinel.write_text("untouched")
         with self.assertRaisesRegex(inst.InstallError, "destination must not exist"):
             inst.install(arc, target, "0" * 64)
+        self.assertEqual(sentinel.read_text(), "untouched")
+
+    def test_seed_intel_rejects_corruption_before_fetch_and_never_reuses_work(self):
+        try:
+            inst.check_host()
+        except inst.InstallError as exc:
+            self.skipTest(str(exc))
+        arc = self.work / ARCHIVE
+        arc.write_bytes(b"corrupt package")
+        (self.work / "SHA256SUMS.txt").write_text(f"{'0' * 64}  {ARCHIVE}\n")
+        work = self.work / "seed work"
+        cmd = ["bash", str(HERE / "bootstrap.sh"), "seed-intel", str(arc), str(work)]
+        env = dict(os.environ, GIT_ALLOW_PROTOCOL="")
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+        self.assertEqual(list(work.iterdir()), [])
+        sentinel = work / "keep"
+        sentinel.write_text("untouched")
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("work directory must be empty", result.stderr)
         self.assertEqual(sentinel.read_text(), "untouched")
 
     def test_noncanonical_archive_and_existing_symlink_refused(self):

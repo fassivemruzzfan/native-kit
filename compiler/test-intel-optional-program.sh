@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Optional (nonstrict) K2 Intel Darwin Program admission and honest fallback.
-# This must run with the self-built 39-patch candidate; Linux only checks the
+# This must run with the matching self-built compiler. Linux only checks the
 # pure role predicates elsewhere and must not manufacture a Mach-O witness.
 set -euo pipefail
 [[ $(uname -sm) == 'Darwin x86_64' ]] || { echo 'needs native Intel macOS 14+' >&2; exit 2; }

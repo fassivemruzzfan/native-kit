@@ -56,6 +56,31 @@ upstream Intel release is assumed.
 
 ### Build from source
 
+#### Rebuild on an Intel Mac
+
+If you have a trusted Intel compiler archive from this port and its adjacent
+`SHA256SUMS.txt`, you can build the next seed locally. This works across
+patch changes at the same upstream revision. It needs Git access to the pinned
+Blood source, Python 3 and the Apple command line tools. Use a new work
+directory outside the checkout.
+
+```sh
+bash compiler/bootstrap.sh seed-intel /path/to/blood-0.0.22-macos-x86_64.tar.gz /tmp/blood-seed
+(cd /tmp/blood-seed/transfer && shasum -a 256 -c SHA256SUMS.txt)
+```
+
+The installer checks the archive and probes the compiler in a private directory.
+`HOST-SHA256SUMS.txt` records the build tool and its upstream revision. The
+build uses the current patches, a new database and the standard library from
+source. It signs the new executable locally and packs it with its own source
+receipt. Feed `/tmp/blood-seed/transfer/blood-x86_64.tar.gz` to the native
+stage below or directly to the [Sonoma qualifier](SONOMA-14.8.2.md).
+Keep the original archive and checksum with the build log for provenance.
+The local seed is an intermediate compiler. Only the full qualification
+command runs the release checks.
+
+#### Bootstrap from another machine
+
 For a local Apple Silicon system running macOS 15+ with Xcode/CLT, Python 3.8+, Git and jq:
 
 ```sh
@@ -85,9 +110,11 @@ For older already-exported bundles, on the Mac use:
 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" CC="$(xcrun --find clang)" sh ./bootstrap.sh
 ```
 
-On the Intel Mac, with Xcode/CLT, Python 3.8+, Git and jq, set the path below to the transferred seed archive (from
-cross-arm or link-ir). Keep its SHA256SUMS.txt in the same directory. Only use archives whose producer
-you trust; they include executable compiler code.
+#### Self-build on the Intel Mac
+
+On the Intel Mac, with Xcode/CLT, Python 3.8+, Git and jq, set the path below to the seed archive from
+`seed-intel`, `cross-arm` or `link-ir`. Keep its SHA256SUMS.txt in the same directory.
+Choose a trusted producer because the archive contains executable compiler code.
 
 ```sh
 bash compiler/bootstrap.sh native /path/to/blood-x86_64.tar.gz /tmp/blood-intel-stage

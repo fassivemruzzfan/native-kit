@@ -9,9 +9,15 @@ records the same product/build. These are local OS identity checks, not hardware
 attestation. No self-hosted runner, persistent credentials, OS reinstall, release
 publication, or user data collection is required by the gate.
 
-## Current Devin branch: 39-patch compiler
+## Current compiler with 40 patches
 
-For `devin/1798141856-intel-sonoma`, follow [the Devin transfer and exact-host procedure](DEVIN-14.8.2-TRANSFER.md). Use a successful full 39-patch export from the branch's [producer workflow](../.github/workflows/devin-sonoma-transfer.yml), not the older [38-patch run](https://github.com/fassivemruzzfan/native-kit/actions/runs/51814991683). The 39 ordered patches reconstruct Blood tree `aae8988ac86ef0889450a2837badcb0e1c622230`; the independently reconstructed source receipt SHA-256 is `3c7b32f68d0fc81a4f7618e071b49f9a1f7869e583669620edaa48fda024e3f0`. The new explicit optional Program route and its fallback are checked against the actual installed compiler. Give the receiver a reviewed later `--qualify-commit` only when all compiler/IR-producing inputs match. Old package, IR or native results cannot attest the new compiler.
+The [current patch queue](../INTEL-STATUS.md) includes a test-only change to
+the Darwin worker probe. Even a test-only edit changes the source receipt.
+Build a [fresh seed on Intel](README-bootstrap.md#rebuild-on-an-intel-mac)
+from a trusted compiler package and run the manual qualifier below, or use a
+matching full export from the [Devin workflow](../.github/workflows/devin-sonoma-transfer.yml)
+with [its receiver](DEVIN-14.8.2-TRANSFER.md). The receiver accepts a later
+`--qualify-commit` only when every compiler and IR input matches.
 
 ## Historical main transfer: 32 patches, not the Devin port
 
@@ -43,8 +49,8 @@ sudo, paid CI or automatic package installation is performed by these commands.
 # Checks host identity ONLY, does not run the port or produce a success receipt.
 python3 -B compiler/qualify_sonoma_1482.py --check-host
 
-# Use a trusted transfer for this exact checkout/patch queue, from bootstrap.sh
-# emit-linux (IR) or cross-arm (Intel seed). Keep its SHA256SUMS.txt adjacent.
+# Use an exact matching transfer from bootstrap.sh emit-linux (IR),
+# seed-intel or cross-arm (seed). Keep its SHA256SUMS.txt adjacent.
 # Use a NEW path OUTSIDE this checkout for each full run.
 python3 -B compiler/qualify_sonoma_1482.py \
   /absolute/transfer/blood-x86_64-ir.tar.gz /absolute/work/native-kit-14.8.2-run-1

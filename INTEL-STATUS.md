@@ -4,16 +4,36 @@ The following checks distinguish source-level results, cross-emitted object resu
 and actual runtime validation. The target is a full upstream Blood compiler plus native-kit
 on genuine x86_64 macOS 14.8.2 (23J126), with the existing 14.0 deployment floor.
 
-## Current Devin branch: 39-patch candidate
+## Intel Sonoma candidate with 40 patches
+
+Patch 0040 corrects a shared Darwin worker test. It reads the host architecture
+independently of the launcher, then checks the exact worker argument, paths,
+backtrace setting and idle timeout in both normal and quiet mode. The native
+bootstrap also runs this probe before packaging. The launcher itself is unchanged.
+
+Replaying all 40 patches on `932e591be5ac93db64bb9fdc52c7ca8322485431` produces
+tree `651849c2b7b438e9cd0173ec58682dced8340f16` and source receipt SHA-256
+`ce81db5a0540595e555b55587a8c530ddee77dbd4a349f6264fa7512795f5446`.
+The independent scanner reproduced the complete 2,544-test roster byte for byte.
+On Intel Sonoma 14.8.2 (23J126), the installed 39-patch compiler reproduced
+the original failure and ran all 82 Darwin backend tests successfully on
+the corrected source, uncached. These are development checks. The full
+qualifier needs a newly compiled [local Intel seed](compiler/README-bootstrap.md#rebuild-on-an-intel-mac)
+or a matching [Devin transfer](compiler/DEVIN-14.8.2-TRANSFER.md).
+
+## Previous 39-patch compiler
 
 The new optional direct Program route changes the actual compiler. The **39** ordered patches
 against `932e591be5ac93db64bb9fdc52c7ca8322485431` reconstruct Git tree
 `aae8988ac86ef0889450a2837badcb0e1c622230`, canonical source receipt SHA-256
 `3c7b32f68d0fc81a4f7618e071b49f9a1f7869e583669620edaa48fda024e3f0`.
-Use this branch's [transfer procedure](compiler/DEVIN-14.8.2-TRANSFER.md) and a **fresh**
-39-patch export. The old 38-patch transfer cannot qualify this compiler. A normal `--dev`
-build still defaults to native LLVM; the [optional Intel direct backend](compiler/DEV-BACKENDS.md)
-requires explicit opt-in. No full physical-host qualification of this compiler is claimed here.
+The [39-patch export](https://github.com/fassivemruzzfan/native-kit/actions/runs/51847527838)
+was used for commit `38d2d014f65332c413791a11fe33356612971f75`. On Intel Sonoma
+14.8.2 the native self-build, SDK verification, extracted clients and selected
+tests passed. After 875 query and 166 store tests, the Darwin suite stopped
+at 81/82 because the probe expected the ARM worker argument on Intel. The run
+issued no qualification. The [optional Intel direct backend](compiler/DEV-BACKENDS.md)
+still requires explicit opt-in.
 
 ## Previous 38-patch compiler: observed native evidence, not a 39-patch result
 

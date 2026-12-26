@@ -1,0 +1,29 @@
+diff --git a/compiler/dev_arm64/fault_tests.blood b/compiler/dev_arm64/fault_tests.blood
+index 3ff3d04..e2bc828 100644
+--- a/compiler/dev_arm64/fault_tests.blood
++++ b/compiler/dev_arm64/fault_tests.blood
+@@ -425,2 +425,5 @@ test "spawn_worker_with_ino and channel lifecycle reject bad args and configure
+     assert worker_main(["prog", "/root", "/sock", "extra"]) == 2u8
++    assert intel_worker_main([]) == 2u8
++    assert intel_worker_main(["prog", "/root"]) == 2u8
++    assert intel_worker_main(["prog", "/root", "/sock", "extra"]) == 2u8
+     let imports = import_plan(fixture_imports().names, "/tmp")?
+@@ -464,5 +467,12 @@ test "spawn_worker_with_ino and channel lifecycle reject bad args and configure
+
++        // Check the shared Darwin launcher against the host, independently of its selector.
++        assert INTEL_JIT_WORKER_FLAG != WORKER_FLAG
++        let expected_flag = match std.os.host_arch_raw() {
++            .Some(.X86_64) => INTEL_JIT_WORKER_FLAG
++            .Some(.Aarch64) => WORKER_FLAG
++            _ => return assert false
++        }
+         let (loud_line, loud_pid) = ft_run_spawn_probe(script, dir, false)?
+         let _ = blood.dev.reap_pid(loud_pid)
+-        assert loud_line == "$WORKER_FLAG|$dir|/tmp/blood-ft-sock||4321"
++        assert loud_line == "$expected_flag|$dir|/tmp/blood-ft-sock||4321"
+
+@@ -470,3 +480,3 @@ test "spawn_worker_with_ino and channel lifecycle reject bad args and configure
+         let _ = blood.dev.reap_pid(quiet_pid)
+-        assert quiet_line == "$WORKER_FLAG|$dir|/tmp/blood-ft-sock|0|4321"
++        assert quiet_line == "$expected_flag|$dir|/tmp/blood-ft-sock|0|4321"
+     }
