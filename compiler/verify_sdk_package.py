@@ -7,13 +7,27 @@ The independent SDK audit and native client acceptance tests are still required.
 import argparse
 from pathlib import Path
 import plistlib
+import re
 import struct
 import sys
 
 from audit_sonoma import AuditError, archive, chunk, cstr, leb_end, need, parse, words
 
 LIB_ID = '@rpath/libbnk.dylib'
-API = ('_bnk_call', '_bnk_read', '_bnk_view', '_bnk_version', '_bnk_request', '_blood_last_trap_msg')
+API = ('_bnk_call', '_bnk_read', '_bnk_view', '_bnk_version', '_bnk_request', '_blood_last_trap_msg',
+       '_blood_thread_enter', '_blood_thread_leave', '_blood_last_trap_code', '_blood_cdylib_last_trap')
+
+
+def public_symbols(header):
+    # Blood's generated C header emits one extern prototype per line. Check every
+    # bnk_/blood_ declaration, not just wrappers reached by the examples; do not
+    # let a missing declaration silently shrink the preexisting public contract.
+    src = re.sub(rb'/\*.*?\*/', b'', header, flags=re.S)
+    names = {'_' + s.decode('ascii') for s in re.findall(
+        rb'(?m)^[ \t]*extern[ \t]+[^();\n]*?\b((?:bnk|blood)_[A-Za-z0-9_]+)[ \t]*\(', src)}
+    missing = set(API) - names
+    need(not missing, 'public header missing ABI declarations: ' + ', '.join(sorted(missing)))
+    return sorted(names)
 
 
 def metadata(path, kind):
@@ -87,12 +101,14 @@ def static_client(path):
 
 def package(root):
     libdir = root/'lib'
+    header = (root/'include/bnk.h').read_bytes()
+    public_api = public_symbols(header)
     _, deps, _, _, _ = metadata(root/'bin/bnk', 2)
     need(all(map(os_lib, deps)), f'CLI has non-system dependencies: {deps}')
     ident, deps, _, _, trie = metadata(libdir/'libbnk.dylib', 6)
     need(ident == LIB_ID, f'dylib install name is not relocatable: {ident!r}')
     need(all(map(os_lib, deps)), f'dylib has non-system dependencies: {deps}')
-    for symbol in API:
+    for symbol in public_api:
         need(exported(trie, symbol), f'dylib does not export {symbol} locally')
     _, deps, imports, paths, node_trie = metadata(libdir/'bnk.node', 8)
     need(LIB_ID in deps and all(name == LIB_ID or os_lib(name) for name in deps),
@@ -107,11 +123,11 @@ def package(root):
     info = plistlib.loads((xc/'Info.plist').read_bytes())
     need(info.get('AvailableLibraries') == [expected], 'wrong/missing Intel XCFramework slice')
     slc = xc/expected['LibraryIdentifier']
-    need((slc/'Headers/bnk.h').read_bytes() == (root/'include/bnk.h').read_bytes(),
+    need((slc/'Headers/bnk.h').read_bytes() == header,
          'static and dynamic public headers differ')
     raw = (slc/expected['LibraryPath']).read_bytes()
     need(raw.startswith(b'!<arch>\n'), 'static library is not a thin archive')
-    members = archive(raw)  # validates each member, including normally unreferenced members
+    members = archive(raw, required_symbols=public_api)  # verifies all members, even those no Swift call pulls in
     return members
 
 
@@ -124,7 +140,7 @@ def main():
     opt = args.parse_args()
     if opt.package:
         n = package(opt.package)
-        print(f'Intel SDK metadata passed: CLI, dylib exports, Node binding and {n} static archive members.')
+        print(f'Intel SDK metadata passed: CLI, dylib exports, Node bindings, static C symbols and {n} archive members.')
     elif opt.dynamic_client:
         client(opt.dynamic_client)
     else:

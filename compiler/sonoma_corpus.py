@@ -54,6 +54,36 @@ def qualify_load(rec):
     return head, generation
 
 
+def qualify_staged_then_full(staged, full):
+    """Only a genuine whole-root check qualifies; staging is an ingest witness.
+
+    The separate processes release ingestion memory before the full check.
+    The complete pinned workspace has 152 unique packages. The full check
+    must actually evaluate the original staged fence without a seal hit.
+    """
+    def packages(row):
+        ps = row.get('packages')
+        require(isinstance(ps, list) and len(ps) == 152 and
+                all(isinstance(p, str) and p for p in ps) and len(set(ps)) == 152 and
+                {'blood', 'std'}.issubset(ps), 'incomplete pinned workspace package roster')
+        require(row.get('target', TARGET) == TARGET, 'wrong source-load target')
+        return set(ps)
+    require(staged.get('route') == 'query-v2' and staged.get('stage') == 'load' and
+            staged.get('ok') is True and staged.get('roots') == '0' * 64 and
+            staged.get('seal_hit') is False and type(staged.get('rechecked')) is int and
+            staged['rechecked'] == 0 and type(staged.get('generation')) is int and
+            staged['generation'] == 1 and re.fullmatch(r'[0-9a-f]{64}', staged.get('head', '')) and
+            staged.get('evaluated') == staged['head'], 'missing genuine fresh stage-only source ingestion')
+    staged_packages = packages(staged)
+    fence = qualify_load(full)
+    require(packages(full) == staged_packages and fence == (staged['head'], staged['generation']),
+            'whole workspace or committed source fence changed between staging and check')
+    require(full.get('seal_hit') is False and type(full.get('rechecked')) is int and full['rechecked'] > 0 and
+            re.fullmatch(r'[0-9a-f]{64}', full.get('roots', '')) and full['roots'] != '0' * 64,
+            'source stage or cached seal is not an actual full workspace check')
+    return fence
+
+
 def compiler_suite_result(rec, spec, fence, *, reaching=False):
     n = spec['tests']
     counters = ('listed','picked','executed','passed','failed','refused','cached','skipped','omitted','exit_code')

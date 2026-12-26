@@ -10,7 +10,7 @@ HERE=Path(__file__).resolve().parent
 def run(cmd, cwd, env, ok=True, timeout=120):
     result=subprocess.run(list(map(str,cmd)),cwd=cwd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout)
     if ok and result.returncode:
-        raise RuntimeError(' '.join(map(str,cmd))+'\n'+result.stdout.decode(errors='replace'))
+        raise RuntimeError(f'exit {result.returncode}: '+' '.join(map(str,cmd))+'\n'+result.stdout.decode(errors='replace'))
     return result
 
 def macho(path, wanted):
@@ -102,7 +102,11 @@ def verify(a, work, env):
         from provider_policy import build_policy_controls
         build_policy_controls(work, env, native, cc, flags, dylib, [*mods, 'driver.o', *bodies, *platform_lib], run)
         shutil.copyfile(work/lib,work/'verify-provider.dylib')
-        run([a.writer],work,env)  # exact provider symtab + exports trie + signature; wrong CPU is rejected.
+        result = run([a.writer],work,env,ok=False)
+        if result.returncode:
+            raise RuntimeError(f'linked Program provider verification exited {result.returncode}: '
+                               + result.stdout.decode(errors='replace'))
+        # exact provider symtab + exports trie + signature; wrong CPU is rejected.
 
     if native:
         for name in (lib,'proof'): run(['/usr/bin/codesign','--verify','--strict',name],work,env)

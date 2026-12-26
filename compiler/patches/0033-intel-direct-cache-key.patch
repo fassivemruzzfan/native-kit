@@ -1,0 +1,21 @@
+diff --git a/compiler/drive/build/product/model.blood b/compiler/drive/build/product/model.blood
+index 5feb17b..41437d4 100644
+--- a/compiler/drive/build/product/model.blood
++++ b/compiler/drive/build/product/model.blood
+@@ -204,7 +204,7 @@ const BUILD_FAST_ENV: [str; 11] = [
+ ]
+
+ /// Canonical `BLOOD_*` environment knobs whose values affect host build outputs.
+-const BUILD_PRODUCT_ENV_KNOBS: [str; 32] = [
++const BUILD_PRODUCT_ENV_KNOBS: [str; 33] = [
+     "BLOOD_CC",
+     "BLOOD_LD",
+     "BLOOD_KEEP_SYMS",
+@@ -224,6 +224,7 @@ const BUILD_PRODUCT_ENV_KNOBS: [str; 32] = [
+     "BLOOD_DEV_PROVISION",
+     "BLOOD_CPU",
+     "BLOOD_DEV_STRICT",
++    "BLOOD_EXPERIMENTAL_MACX64_DIRECT",
+     "BLOOD_PGO_GENERATE",
+     "BLOOD_PGO_USE",
+     "BLOOD_EMIT_RELOCS",

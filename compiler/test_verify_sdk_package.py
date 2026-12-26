@@ -36,7 +36,7 @@ class PackageControls(unittest.TestCase):
         (self.slice/'Headers').mkdir(parents=True)
         for path in (self.kit/'include/bnk.h', self.slice/'Headers/bnk.h'):
             path.parent.mkdir(exist_ok=True)
-            path.write_bytes(b'/* identical fixture header */\n')
+            path.write_text(''.join(f'extern void {name[1:]}(void);\n' for name in V.API))
         (self.xc/'Info.plist').write_bytes(plistlib.dumps(dict(AvailableLibraries=[
             dict(LibraryIdentifier='macos-x86_64',LibraryPath='libCBloodNativeKit.a',
                  SupportedArchitectures=['x86_64'], SupportedPlatform='macos', HeadersPath='Headers')])))
@@ -45,7 +45,7 @@ class PackageControls(unittest.TestCase):
         self.obj = self.asm('main', self.funcs(['_main']))
         self.ldo(self.cli, self.obj, '-e', '_main')
         self.a = self.slice/'libCBloodNativeKit.a'
-        self.add_member(self.obj)
+        self.add_member(self.asm('staticApi', self.funcs(V.API)))
         self.public = self.lib/'libbnk.dylib'
         self.node = self.lib/'bnk.node'
         self.build_lib()
@@ -97,6 +97,21 @@ class PackageControls(unittest.TestCase):
         with self.assertRaisesRegex(V.AuditError,'headers differ'):
             V.package(self.kit)
 
+    def test_public_header_cannot_shrink_or_advertise_undefined_functions(self):
+        paths = [self.kit/'include/bnk.h', self.slice/'Headers/bnk.h']
+        old = paths[0].read_text()
+        for path in paths:
+            path.write_text(old.replace('extern void blood_thread_leave(void);', '/* extern void blood_thread_leave(void); */'))
+        with self.assertRaisesRegex(V.AuditError, 'header missing .*_blood_thread_leave'):
+            V.package(self.kit)
+        for path in paths:
+            path.write_text(old + 'extern void bnk_future(void);\n')
+        with self.assertRaisesRegex(V.AuditError, 'does not export _bnk_future'):
+            V.package(self.kit)
+        self.build_lib([*V.API, '_bnk_future'])
+        with self.assertRaisesRegex(V.AuditError, 'static SDK missing .*_bnk_future'):
+            V.package(self.kit)
+
     def test_deployment_floor_and_unused_archive_member(self):
         self.build_lib(floor='14.4')
         with self.assertRaisesRegex(V.AuditError,'post-14.0'):
@@ -131,6 +146,19 @@ class PackageControls(unittest.TestCase):
         self.ldo(self.node,self.obj,'-bundle','-rpath','@loader_path','-needed_library',self.public)
         with self.assertRaisesRegex(V.AuditError,'does not bind _bnk_call'):
             V.package(self.kit)
+
+    def test_static_archive_must_define_full_c_abi(self):
+        # A valid dylib/Node pair and matching headers cannot cover a hollow archive.
+        # Replace the member in-place (same name) inside this test's disposable archive.
+        others = [name for name in V.API if name != '_bnk_request']
+        cases = [self.funcs(['_unused']), self.funcs(others) + '.data\n.quad _bnk_request\n',
+                 self.funcs(others) + '.text\n_bnk_request:\n ret\n']
+        for body in cases:
+            self.add_member(self.asm('staticApi', body))
+            with self.assertRaisesRegex(V.AuditError, 'static SDK missing .*_bnk_request'):
+                V.package(self.kit)
+        self.add_member(self.asm('otherMember', self.funcs(['_bnk_request'])))
+        self.assertEqual(V.package(self.kit), 2)  # definitions may span archive members
 
     def test_final_static_and_dynamic_consumers(self):
         V.static_client(self.cli)

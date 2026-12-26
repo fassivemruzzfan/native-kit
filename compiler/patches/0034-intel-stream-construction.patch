@@ -1,0 +1,11 @@
+--- a/compiler/emit/dev/index.blood
++++ b/compiler/emit/dev/index.blood
+@@ -58,7 +58,7 @@ pub struct DevStream {
+     /// True when this Linux x64 executable stream carries a Layer 1 runtime ref so direct
+     /// dynamic PIE emission can proceed without probing `clang` or `ld.lld`.
+     no_cc_layer1: bool = false
+-    priv intel_macho: bool = false
++    pub intel_macho: bool = false
+ }
+
+ priv fn dev_generation(path: str) -> Option<ToolGeneration> needs { std.os.Libc } {

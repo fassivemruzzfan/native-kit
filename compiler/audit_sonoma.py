@@ -130,7 +130,7 @@ def chained(b, record):
         record(ordinal, cstr(pool, v >> (32 if kind == 3 else 9)), bool(v & (1 << bits)))
 
 
-def parse(data, object_only=False, *, load_records=None):
+def parse(data, object_only=False, *, load_records=None, missing_object_symbols=None):
     b = intel_slice(data)
     magic, cpu, cpu_sub, typ, count, command_bytes, _, _ = words('<8I', b)
     need((magic, cpu, cpu_sub & 0xffffff) == (0xfeedfacf, CPU, 3),
@@ -174,6 +174,17 @@ def parse(data, object_only=False, *, load_records=None):
     need(pos == len(commands), 'load command count/size mismatch')
     need(len(mins) == 1 and mins[0] <= TARGET, f'missing, ambiguous, or post-14.0 deployment target: {mins}')
     if object_only:
+        if missing_object_symbols and table:
+            # Check actual external section definitions in object members. The ranlib
+            # index, an undefined reference, a common symbol and local debug names
+            # are not implementations of the SDK ABI. Runtime tests check behavior.
+            off, n, so, ss = table
+            strs = chunk(b, so, ss)
+            for at, ntyp, sect, _, _ in struct.iter_unpack('<IBBHQ', chunk(b, off, n * 16)):
+                if not (ntyp & 0xe0) and (ntyp & 0x0f) == 0x0f and sect:  # N_SECT | N_EXT
+                    missing_object_symbols.discard(cstr(strs, at))
+                    if not missing_object_symbols:
+                        break
         return
     need((typ == 6) == (ident is not None), 'unexpected or missing dylib ID')
     found, defined = set(), set()
@@ -210,7 +221,8 @@ def parse(data, object_only=False, *, load_records=None):
     return ident, loads, found, defined
 
 
-def archive(data):
+def archive(data, *, required_symbols=()):
+    missing = set(required_symbols)
     raw = intel_slice(data)
     need(raw.startswith(b'!<arch>\n'), 'unsupported static archive')
     at, members = 8, 0
@@ -228,11 +240,12 @@ def archive(data):
         if name in ('/', '//', '/SYM64/') or name.startswith('__.SYMDEF'):
             continue
         try:
-            parse(body, object_only=True)
+            parse(body, object_only=True, missing_object_symbols=missing)
         except AuditError as e:
             raise AuditError(f'archive member {name}: {e}') from e
         members += 1
     need(at == len(raw) and members, 'truncated or empty archive')
+    need(not missing, 'static SDK missing external definitions: ' + ', '.join(sorted(missing)))
     return members
 
 

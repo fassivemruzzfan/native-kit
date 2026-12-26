@@ -62,7 +62,7 @@ class Controls(unittest.TestCase):
             'ProductBuildVersion': '23A334' if ver == '14.0' else 'other-fixture',
         }))
         for stem, exports in dict(libFixture=['_fixture_ok'] + (['_future'] if ver == '14.4' else []),
-                                  libOther=['_other', '_future'], libSystem=['_unused_system'],
+                                  libOther=['_other', '_future'], libSystem=['_unused_system', 'dyld_stub_binder'],
                                   libobjc=['_unused_objc']).items():
             (lib / (stem + '.tbd')).write_text(
                 '--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos ]\n'
@@ -82,7 +82,7 @@ class Controls(unittest.TestCase):
 
     def dylib(self, name, syms, providers, flags=(), arch='x86_64'):
         image, obj = self.root / (name + '.dylib'), self.root / (name + '.o')
-        self.asm(f'.section __DATA,__data\n.globl _test_{name}\n_test_{name}:\n  .quad 0\n'
+        self.asm(f'.section __DATA,__data\n.p2align 3\n.globl _test_{name}\n_test_{name}:\n  .quad 0\n'
                  + ''.join('  .quad ' + sym + '\n' for sym in syms), obj, arch)
         A.command([self.ld, '-arch', arch, '-platform_version', 'macos', '14.0', '14.0', '-dylib',
                    '-install_name', '@rpath/' + image.name, '-o', image, *flags, obj, *providers])
@@ -106,9 +106,15 @@ class Controls(unittest.TestCase):
 
     def test_classic_chained_and_local(self):
         for name, fmt in [('classic', '-no_fixup_chains'), ('chained', '-fixup_chains')]:
-            image = self.dylib(name, ['_fixture_ok', '_other'], [self.f, self.other], [fmt])
-            self.assertEqual(A.parse(image.read_bytes())[2], {('/usr/lib/libFixture.dylib', '_fixture_ok', False),
-                                                             ('/usr/lib/libOther.dylib', '_other', False)})
+            refs = [('/usr/lib/libFixture.dylib', '_fixture_ok'), ('/usr/lib/libOther.dylib', '_other')]
+            providers = [self.f, self.other]
+            if name == 'classic':
+                # Apple's classic linker requests dyld_stub_binder even for data-only fixtures.
+                # Force the same explicit strong reference on both Apple's ld and LLVM lld.
+                refs.append(('/usr/lib/libSystem.dylib', 'dyld_stub_binder'))
+                providers.append(self.base / 'usr/lib/libSystem.tbd')
+            image = self.dylib(name, [s for _, s in refs], providers, [fmt])
+            self.assertEqual(A.parse(image.read_bytes())[2], {(p, s, False) for p, s in refs})
             self.audit([image], self.base)
         client = self.dylib('client', ['_test_chained'], [image])
         self.audit([client, image], self.base)

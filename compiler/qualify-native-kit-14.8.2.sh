@@ -7,6 +7,17 @@ set -euo pipefail
 umask 077
 case "$#" in 1) ;; *) printf '%s\n' "Usage: bash $0 path/to/transfer.zip-or-extracted-folder" >&2; exit 2;; esac
 download=$1
+# Never silently qualify the frozen 32-patch main build when invoked from a
+# checkout carrying a different compiler. Standalone copies remain historical.
+script_dir=$(cd "$(dirname "$0")" && pwd -P)
+if test -d "$script_dir/patches"; then
+  queue=$(git -C "$script_dir" rev-parse --verify 'HEAD:compiler/patches' 2>/dev/null || true)
+  if [[ $queue != 637443461545a83971646731725eb44b25304cf1 ]]; then
+    printf '%s\n' 'This historical launcher tests only the 32-patch main build, not this checkout.' \
+      'For the Devin port use compiler/receive_devin_transfer.py; see compiler/DEVIN-14.8.2-TRANSFER.md.' >&2
+    exit 2
+  fi
+fi
 [[ "$(uname -sm)" == 'Darwin x86_64' ]] && [[ "$(/usr/bin/sw_vers -productVersion)" == 14.8.2 ]] &&
   [[ "$(/usr/bin/sw_vers -buildVersion)" == 23J126 ]] ||
   { printf '%s\n' 'Requires native Intel macOS 14.8.2 (23J126); no alternate OS will be certified.' >&2; exit 1; }

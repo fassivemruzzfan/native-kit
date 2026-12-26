@@ -1,0 +1,56 @@
+diff --git a/compiler/llvm/abi.blood b/compiler/llvm/abi.blood
+index 92b92ca..cd88bc2 100644
+--- a/compiler/llvm/abi.blood
++++ b/compiler/llvm/abi.blood
+@@ -708,7 +708,12 @@ pub fn render_sret_sized(ty: str, size: u64, align: u64, access: SretAccess, val
+     render_operand("ptr noalias nonnull$writable sret($ty) align $align$deref", value)
+ }
+
+-/// C aggregate calls and declarations alone carry writable; callbacks retain Blood's spelling.
++/// Apple Clang 16 on Intel Sonoma cannot parse LLVM's optional writable attribute.
++/// Keep typed sret and its alignment identical on C declarations and calls.
++priv fn c_sret_access(target: LlvmTarget) -> SretAccess {
++    if target is .X86_64MacOs { .Blood } else { .Writable }
++}
++
+ pub fn render_sret_arg(ty: str, align: u64, access: SretAccess, value: str) -> str {
+     render_sret_sized(ty, 0, align, access, value)
+ }
+diff --git a/compiler/llvm/ffi/caggregate.blood b/compiler/llvm/ffi/caggregate.blood
+index 34faabf..9585e74 100644
+--- a/compiler/llvm/ffi/caggregate.blood
++++ b/compiler/llvm/ffi/caggregate.blood
+@@ -384,7 +384,7 @@ pub fn c_ret_storage(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMe
+     let a = c_aggregate(m,mut memo,c.target,def)?
+     match a.pass {
+         CPass.Hfa | CPass.ZeroSized => ""
+-        CPass.Memory | CPass.ByVal => { c_operand(mut s,"ptr",render_sret_arg(c_agg_type_name(m, mut memo, def)?, a.align, SretAccess.Writable, ""),"%areg_$dst"); "" }
++        CPass.Memory | CPass.ByVal => { c_operand(mut s,"ptr",render_sret_arg(c_agg_type_name(m, mut memo, def)?, a.align, c_sret_access(c.target), ""),"%areg_$dst"); "" }
+         _ => c_slot(mut fe)
+     }
+ }
+diff --git a/compiler/llvm/llvm_caggregate_tests.blood b/compiler/llvm/llvm_caggregate_tests.blood
+index c8e83c4..f8a6b1d 100644
+--- a/compiler/llvm/llvm_caggregate_tests.blood
++++ b/compiler/llvm/llvm_caggregate_tests.blood
+@@ -204,6 +204,7 @@ test "a declaration returns a memory record through sret and takes a typed slice
+     let big = struct_type_name_in(m, memo, ca_def(shapes, "Big24"))
+     let sig = CSignature { symbol: "f", kind: FfiKind.Plain, params: [CParam.StructVal { def: ca_def(shapes, "Big24") }, CParam.Slice { writable: true }], ret: CRet.StructVal { def: ca_def(shapes, "Big24") }, errno: false, variadic_from: Option<u8>.None, callbacks: [] }
+     assert extern_declaration(m, mut memo, LlvmTarget.X86_64Linux, sig)? == "declare void @f(ptr noalias nonnull writable sret($big) align 8, ptr byval($big) align 8, ptr, i64) nounwind"
++    assert extern_declaration(m, mut memo, LlvmTarget.X86_64MacOs, sig)? == "declare void @f(ptr noalias nonnull sret($big) align 8, ptr byval($big) align 8, ptr, i64)"
+     assert extern_declaration(m, mut memo, LlvmTarget.Aarch64MacOs, sig)? == "declare void @f(ptr noalias nonnull writable sret($big) align 8, ptr noalias nonnull align 8, ptr, i64)"
+ }
+
+diff --git a/compiler/llvm/runtime/libc.blood b/compiler/llvm/runtime/libc.blood
+index 9e0db1e..feb3db0 100644
+--- a/compiler/llvm/runtime/libc.blood
++++ b/compiler/llvm/runtime/libc.blood
+@@ -148,7 +148,7 @@ pub fn extern_c_sig(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSigna
+             let ra: Option<CAgg> = sa.ret.clone()
+             match ra {
+                 Option.Some(a) => if c_in_memory(a) {
+-                    params.push(render_sret_arg(c_agg_type_name(m, mut memo, def)?, a.align, SretAccess.Writable, ""))
++                    params.push(render_sret_arg(c_agg_type_name(m, mut memo, def)?, a.align, c_sret_access(t), ""))
+                     "void"
+                 } else { a.ret.clone() }
+                 Option.None => fail BodyGap { reason: "a C record result has no ABI classification" }

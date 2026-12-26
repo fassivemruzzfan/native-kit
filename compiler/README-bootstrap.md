@@ -56,6 +56,31 @@ upstream Intel release is assumed.
 
 ### Build from source
 
+#### Rebuild on an Intel Mac
+
+If you have a trusted Intel compiler archive from this port and its adjacent
+`SHA256SUMS.txt`, you can build the next seed locally. This works across
+patch changes at the same upstream revision. It needs Git access to the pinned
+Blood source, Python 3 and the Apple command line tools. Use a new work
+directory outside the checkout.
+
+```sh
+bash compiler/bootstrap.sh seed-intel /path/to/blood-0.0.22-macos-x86_64.tar.gz /tmp/blood-seed
+(cd /tmp/blood-seed/transfer && shasum -a 256 -c SHA256SUMS.txt)
+```
+
+The installer checks the archive and probes the compiler in a private directory.
+`HOST-SHA256SUMS.txt` records the build tool and its upstream revision. The
+build uses the current patches, a new database and the standard library from
+source. It signs the new executable locally and packs it with its own source
+receipt. Feed `/tmp/blood-seed/transfer/blood-x86_64.tar.gz` to the native
+stage below or directly to the [Sonoma qualifier](SONOMA-14.8.2.md).
+Keep the original archive and checksum with the build log for provenance.
+The local seed is an intermediate compiler. Only the full qualification
+command runs the release checks.
+
+#### Bootstrap from another machine
+
 For a local Apple Silicon system running macOS 15+ with Xcode/CLT, Python 3.8+, Git and jq:
 
 ```sh
@@ -85,9 +110,11 @@ For older already-exported bundles, on the Mac use:
 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" CC="$(xcrun --find clang)" sh ./bootstrap.sh
 ```
 
-On the Intel Mac, with Xcode/CLT, Python 3.8+, Git and jq, set the path below to the transferred seed archive (from
-cross-arm or link-ir). Keep its SHA256SUMS.txt in the same directory. Only use archives whose producer
-you trust; they include executable compiler code.
+#### Self-build on the Intel Mac
+
+On the Intel Mac, with Xcode/CLT, Python 3.8+, Git and jq, set the path below to the seed archive from
+`seed-intel`, `cross-arm` or `link-ir`. Keep its SHA256SUMS.txt in the same directory.
+Choose a trusted producer because the archive contains executable compiler code.
 
 ```sh
 bash compiler/bootstrap.sh native /path/to/blood-x86_64.tar.gz /tmp/blood-intel-stage
@@ -105,10 +132,22 @@ The Intel workflow re-extracts the actual release archive, checks signatures and
 library outside the checkout, and runs upstream’s real TOML package checks, native and VM tests,
 and warm-cache assertions before uploading it.
 
+The Intel SDK package gate requires every public `bnk_`/`blood_` declaration in
+its generated C header to be exported from the dylib and defined by an actual
+object in the XCFramework archive. A matching copy of the header or a symbol
+named only in an import does not count. This checks the symbol surface, not
+calling conventions or behavior; the extracted native client tests still run.
+The [earlier Devin build at `461a6746`](https://github.com/fassivemruzzfan/native-kit/actions/runs/51776925822/job/160079300884)
+ran its released clients on Intel macOS 26.7.3. Its SDK ZIP
+(`d5084f41ba70b616cad1ed8e1dbf1055912a3cbc5c238cb5ec6cbc7f5ba4d8a0`)
+has all 10 current declarations in both libraries and 47 static members. It is
+not an execution receipt for the current branch or for Sonoma 14.8.2.
+
 **Verification scope.** GitHub retired its macOS 14 hosted runner in November 2026
 ([official notice](https://github.com/actions/runner-images/issues/13518)).
-The standard `macos-15-intel` job tests native Intel execution and verifies Mach-O architecture and
-macOS 14.0 deployment/load-command metadata. This is not execution on Sonoma 14.0: a separate run
-of the same native scripts and native-kit integration suite on a real macOS 14.0 Intel system is needed.
+Automatic builds use `macos-26-intel`. Manual runs can also select `macos-15-intel`.
+Both jobs test native Intel execution and verify Mach-O architecture and macOS 14.0
+deployment metadata. To verify a specific Sonoma version, run the same native scripts
+and Native Kit integration suite on an Intel Mac running that version.
 The AR/IR/cross-build receipt alone is not the native-runtime proof. No private secrets or self-hosted
 runners are used on untrusted public PRs.

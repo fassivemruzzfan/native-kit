@@ -61,6 +61,12 @@ static void OwnedWindow(WKWebView *web) {
 static void Remove(NSString *profile) {
     NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:profile];
     Check(uuid != nil,@"Invalid fixture UUID");
+    // Each remover is a new process. On Sonoma, the static deletion API can
+    // dispatch its completion to an uninitialized WebKit main run loop. Creating
+    // a configuration initializes WebKit; do not create a view or open a profile.
+    WKWebViewConfiguration *bootstrap = [WKWebViewConfiguration new];
+    bootstrap.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    Check(bootstrap.websiteDataStore && !bootstrap.websiteDataStore.persistent,@"Expected isolated WebKit configuration");
     __block BOOL finished = NO;
     __block NSError *problem = nil;
     [WKWebsiteDataStore removeDataStoreForIdentifier:uuid completionHandler:^(NSError *error) {
@@ -84,7 +90,7 @@ int main(int argc, const char *argv[]) {
             Check(argc == 3,@"Expected one test-created profile");
             Remove(@(argv[2]));
         } else {
-            Check(argc == 6 && [@[@"write",@"read",@"other",@"ephemeral"] containsObject:phase],@"Invalid phase");
+            Check(argc == 6 && [@[@"write",@"read",@"other",@"ephemeral",@"after-remove"] containsObject:phase],@"Invalid phase");
             NSString *address = @(argv[2]), *profile = @(argv[3]), *token = @(argv[4]);
             NSURL *url = [NSURL URLWithString:address];
             Check([url.scheme isEqual:@"http"] && [url.host isEqual:@"127.0.0.1"] && url.port &&
@@ -107,6 +113,7 @@ int main(int argc, const char *argv[]) {
             NSString *expr = [NSString stringWithFormat:@"window.fixture(%@,'%@')",write ? @"true" : @"false",nonce.UUIDString];
             id value = Call(@"preview_evaluate",@{@"expression":expr,@"timeoutMs":@12000})[@"value"];
             if ([phase isEqual:@"read"]) Check([value isEqual:nonce.UUIDString],@"Persistent marker lost across restarts");
+            else if ([phase isEqual:@"after-remove"]) Check(value == NSNull.null,@"Removed profile retained the old marker");
             else Check(value == NSNull.null,@"New or ephemeral store already contained the marker");
             if (write) {
                 NSString *out = @(argv[5]);

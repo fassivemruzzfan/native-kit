@@ -1,0 +1,14 @@
+namespace probe;
+
+shareable extern service CtorValue {
+    fn read() -> u64 = "bnk_ctor_value";
+}
+
+pub fn main() -> u8 { 0u8 }
+
+test "constructor_visible" {
+    provide { CtorValue } { assert CtorValue.read() == 21864u64 }
+}
+
+// A Pure cone does not make its package's native initializers safe to load in a worker.
+test "ordinary_case" { assert 11u64 + 2u64 == 13u64 }

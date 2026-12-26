@@ -113,10 +113,9 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       (needs.bootstrap-linux.result == 'success' || needs.bootstrap-arm.result == 'success') }}
-    # GitHub retired its macOS 14 hosted image on Nov 2, 2026. This
-    # executes natively on Intel 15; Mach-O minimum target is 14.0.
-    # Physical Sonoma execution is separately necessary before claiming it.
-    runs-on: ${{ inputs.intel_runner || 'macos-15-intel' }}
+    # Use the available Intel 26 pool for automatic runs. Manual runs can
+    # still select Intel 15. Sonoma execution requires a separate Intel Mac.
+    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 180
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'

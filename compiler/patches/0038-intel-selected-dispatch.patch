@@ -1,0 +1,42 @@
+diff --git a/compiler/emit/dev/publication.blood b/compiler/emit/dev/publication.blood
+index 36e989e..54fbee4 100644
+--- a/compiler/emit/dev/publication.blood
++++ b/compiler/emit/dev/publication.blood
+@@ -61,7 +61,14 @@ priv fn dev_intel_program_cold(mut cs: blood.query.QuerySession, mut selection:
+     }
+     if !package.proved { fail blood.dev.Fallback { reason: "unprovable package link inputs" } }
+     let dir = DevDirectory { provider: c.provider }
+-    let (_, projection) = dev_select_projection_layer1(mut cs, mut selection, cc, mut dir, start, host_cache, host_cache_access, .None)?
++    let (roots, projection) = dev_select_projection_layer1(mut cs, mut selection, cc, mut dir, start, host_cache, host_cache_access, .None)?
++    if c.purpose is .Test {
++        if !(roots is .Tests(ids) && ids.len() == dev_intel_test_slots(c) && ids.len() > 0u64) {
++            fail blood.dev.Fallback { reason: "Intel test dispatch does not match the selection" }
++        }
++    } else if !(roots is .Main(_)) {
++        fail blood.dev.Fallback { reason: "expected an Intel executable entry" }
++    }
+     // These objects are sourced only from the verified, target-checked selection above;
+     // do not accept arbitrary preprojected ELF units just because ObjTarget is X86_64.
+     if projection.objects.len() == 0u64 { fail blood.dev.Fallback { reason: "empty Intel Darwin direct partition" } }
+diff --git a/compiler/runner/selected_test_exec_tests.blood b/compiler/runner/selected_test_exec_tests.blood
+index 6906479..f3e7ef7 100644
+--- a/compiler/runner/selected_test_exec_tests.blood
++++ b/compiler/runner/selected_test_exec_tests.blood
+@@ -146,6 +146,17 @@ test "K2 a strict or JIT request refuses a direct decline per case" {
+     assert native_decline_refusal(TestPolicy {}, "target") is .None
+ }
+
++test "K2 Intel JIT requires isolated tests without package constructors" {
++    assert intel_test_resident_policy(true, true, true, false, true) is .Ok { value: true }
++    assert intel_test_resident_policy(false, true, true, false, true) is .Err(_)
++    assert intel_test_resident_policy(true, false, true, false, true) is .Err(_)
++    assert intel_test_resident_policy(true, true, false, false, true) is .Err(_)
++    assert intel_test_resident_policy(true, true, true, true, true) is .Err(_)
++    assert intel_test_resident_policy(true, true, true, true, false) is .Ok { value: false }
++    assert intel_test_resident_policy(true, true, false, false, false) is .Ok { value: false }
++    assert intel_test_resident_policy(true, false, true, false, false) is .Ok { value: false }
++}
++
+ test "K2 arm64 JIT refuses a strict host or FFI case per case" {
+     // BLOOD_DEV_JIT=1 requires the worker. A host/FFI case cannot use it, and silently
+     // executing the signed snapshot would break the oracle's strict-host refusal.

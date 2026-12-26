@@ -86,7 +86,7 @@ shopt -s nullglob
 receipts=("$tmp"/db/k2-objects/dev-macos-x64/streams/*.intel.receipt)
 [[ ${#receipts[@]} == 1 ]]; receipt=${receipts[0]}; index=${receipt%.receipt}.index
 test -s "$receipt"; test -s "$index"
-rpath=$(/usr/bin/otool -l live | awk '$1=="cmd"{m=$2;next} m=="LC_RPATH"&&$1=="path"{print $2}')
+rpath=$(/usr/bin/otool -l live | awk -f "$here/tests/starter-direct/provider-rpath.awk")
 [[ "$rpath" = /* && "$rpath" != *$'\n'* && -f "$rpath/libblood_rt_dev.dylib" ]] || { echo "invalid provider RPATH: $rpath" >&2; exit 1; }
 provider="$rpath/libblood_rt_dev.dylib"
 /usr/bin/codesign --verify --strict "$provider"; bash "$here/verify-macho.sh" "$provider"
