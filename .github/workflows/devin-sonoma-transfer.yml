@@ -55,7 +55,7 @@ jobs:
         id: transfer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sonoma-devin-linux-ir-${{ github.sha }}
+          name: sonoma-devin-linux-ir-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/devin-export/transfer/
           compression-level: 0
           if-no-files-found: error
@@ -63,7 +63,7 @@ jobs:
       - name: Upload the independently checkable source and transfer receipts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sonoma-devin-receipt-${{ github.sha }}
+          name: sonoma-devin-receipt-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/devin-export/receipt/
           if-no-files-found: error
           retention-days: 30

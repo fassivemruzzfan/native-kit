@@ -53,7 +53,9 @@ def metadata(source, run_id, artifact_id, get=get_json):
     a = get("actions/artifacts/" + str(artifact_id))
     wr = a.get("workflow_run") or {}
     size = a.get("size_in_bytes")
-    require(a.get("id") == artifact_id and a.get("name") == "sonoma-devin-linux-ir-" + source and
+    artifact_base = "sonoma-devin-linux-ir-" + source
+    valid_name = a.get("name") == f"{artifact_base}-{attempt}" or (attempt == 1 and a.get("name") == artifact_base)
+    require(a.get("id") == artifact_id and valid_name and
             a.get("expired") is False and wr.get("id") == run_id and wr.get("head_sha") == source and
             wr.get("repository_id") == wr.get("head_repository_id") == REPO_ID and
             type(size) is int and 0 < size <= 2 * 1024**3 and

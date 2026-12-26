@@ -16,7 +16,7 @@ FORK = {"id": receiver.REPO_ID, "full_name": receiver.REPO}
 RUN = {"id": 4, "head_branch": receiver.BRANCH, "head_sha": SHA, "path": receiver.WORKFLOW,
        "event": "push", "status": "completed", "conclusion": "success", "run_attempt": 2,
        "head_repository": FORK.copy(), "repository": FORK.copy()}
-ART = {"id": 5, "name": "sonoma-devin-linux-ir-" + SHA, "expired": False, "size_in_bytes": 314159,
+ART = {"id": 5, "name": "sonoma-devin-linux-ir-" + SHA + "-2", "expired": False, "size_in_bytes": 314159,
        "digest": "sha256:" + "b"*64, "workflow_run": {"id": 4, "head_sha": SHA,
        "repository_id": receiver.REPO_ID, "head_repository_id": receiver.REPO_ID}}
 
@@ -36,6 +36,18 @@ class Provenance(unittest.TestCase):
         p = self.selected()
         self.assertEqual((p["source"], p["run_attempt"], p["job_id"], p["zip_sha256"]),
                          (SHA, 2, 6, "b"*64))
+
+    def test_artifact_must_match_the_successful_attempt(self):
+        base = "sonoma-devin-linux-ir-" + SHA
+        for name in (base, base + "-1"):
+            with self.subTest(name=name), patch.dict(self.a, name=name), self.assertRaises(ValueError):
+                self.selected()
+
+    def test_legacy_artifact_is_accepted_for_first_attempt(self):
+        self.r["run_attempt"] = 1
+        self.data["actions/runs/4/attempts/1/jobs?per_page=100"] = {"jobs": self.jobs}
+        self.a["name"] = "sonoma-devin-linux-ir-" + SHA
+        self.assertEqual(self.selected()["run_attempt"], 1)
 
     def test_wrong_branch_source_event_workflow_or_state(self):
         for key, value in (("head_branch","main"), ("head_sha","e"*40), ("event","pull_request"),

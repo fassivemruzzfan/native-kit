@@ -2,7 +2,7 @@
 
 The historical `qualify-native-kit-14.8.2.sh` launcher tests **a different main commit and a 32-patch transfer**. Do not use it for the Devin branch. A Linux export or host-only toolchain test is not release qualification.
 
-1. Get a successful **Devin Intel Sonoma compiler transfer** run on `fassivemruzzfan/native-kit`, branch `devin/1798141856-intel-sonoma`. Record its full head SHA, run ID, and the artifact ID for **`sonoma-devin-linux-ir-<full-head-sha>`**, *not* the separate receipt ZIP. Run this receiver from a checkout containing the script. It fetches an independent snapshot of the official public Devin branch; your local remote and working tree do not select the code to test.
+1. Get a successful **Devin Intel Sonoma compiler transfer** run on `fassivemruzzfan/native-kit`, branch `devin/1798141856-intel-sonoma`. Record its full head SHA, run ID, and the artifact ID for **`sonoma-devin-linux-ir-<full-head-sha>-<attempt>`**. Older first-attempt runs use the name without the attempt suffix. Run this receiver from a checkout containing the script. It checks the official public branch independently of your local remote.
 2. Download the **original ZIP**. A signed-in GitHub download or `gh api repos/fassivemruzzfan/native-kit/actions/artifacts/"$ARTIFACT"/zip > devin-ir.zip` preserves its bytes. Don't unpack/repack the ZIP or substitute the earlier main archive. Keep the download outside your checkout.
 3. On the connected native Intel Mac running **macOS 14.8.2 (23J126)**, with the [documented tools and logged-in GUI](SONOMA-14.8.2.md), run:
 
