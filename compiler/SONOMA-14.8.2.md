@@ -67,7 +67,14 @@ compiler/ownership test selections. The compiler corpus ingests the complete tes
 `load --stage-only .` in a separate process, then performs a real ordinary full `load .`
 on that same fresh database and exact staged source fence. The stage-only receipt
 is not a source check. All 152 workspace packages must match, and full evaluation
-must have nonzero checked work without a seal hit. Both commands and frozen test
+must have nonzero checked work without a seal hit. A native seed previously linked from an authenticated transfer can be used via the existing
+seed input route. With separately verified original native link evidence, supply
+`--linked-seed-provenance /absolute/path/to/linked-seed-provenance.json` to the qualifier.
+The qualifier binds the supplementary witness, the actual seed digest, the
+physical host and the freshly rebuilt compiler source receipt. It still performs
+every native self-build, package and corpus gate; it does not claim another IR link.
+
+The native compiler self-host stage, both source-load commands and frozen test
 invocations use the upstream `BLOOD_QUERY_CACHE_MB=64` decoded block/object cache
 budget; this does not cap total RSS, select tests, or change the default compiler
 engine. Each original suite then runs uncached on that exact frozen checked head. Use a fresh, durable private

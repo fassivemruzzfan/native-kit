@@ -206,6 +206,8 @@ def write_prefix(out,rev,host,transfer,ledger,artifacts,version,src,corpus,paths
     for n in paths: add(out/"kit"/n)
     for n in (sdk,sdk+".sha256"): add(out/"kit/dist"/n)
     add(corpus)
+    linked_seed_witness=out/"linked-seed-provenance.json"
+    if linked_seed_witness.exists(): add(linked_seed_witness)
     for root,files in ((src,compiled),(out/"kit",kit_tree),(out/"self-host/install",built),(out/"installed",installed)):
         for n,rec in files.items(): evidence[(root/n).relative_to(out).as_posix()]=rec["sha256"]
     report=dict(format="native-kit-sonoma-prefix-checkpoint-v1",qualification=False,gate_commit=rev,
