@@ -1,0 +1,13 @@
+diff --git a/compiler/emit/dev/intel_program_darwin_tests.blood b/compiler/emit/dev/intel_program_darwin_tests.blood
+index 8d293a2..310a6c7 100644
+--- a/compiler/emit/dev/intel_program_darwin_tests.blood
++++ b/compiler/emit/dev/intel_program_darwin_tests.blood
+@@ -32,6 +32,8 @@ test "K2 Intel Darwin private Program runs cold, unchanged and reader-edited sig
+         names.insert(pkg.id,"app")
+         let owner = blood.store_v2.recover_tip(store.clone())?
+         di_objc_ingest(mut owner,pkg.clone(),names.clone(),"namespace app;\nfn main() -> u8 { 41u8 }\n","intel-cold")?
++        // ingest_k2 prepares the edit on owner. Each run opens a new reader at the published tip.
++        owner.publish(mut cuts)?
+         let main_id: Option<blood_core.DefId> = .None
+         for row in owner.admit_catalog()? {
+             if blood.ingest.vis_label(row.name.label) == "main" { main_id = .Some(row.id) }

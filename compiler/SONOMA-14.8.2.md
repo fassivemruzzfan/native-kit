@@ -9,7 +9,17 @@ records the same product/build. These are local OS identity checks, not hardware
 attestation. No self-hosted runner, persistent credentials, OS reinstall, release
 publication, or user data collection is required by the gate.
 
-## Ready verified transfer for the 32-patch candidate
+## Current compiler with 40 patches
+
+The [current patch queue](../INTEL-STATUS.md) includes a test-only change to
+the Darwin worker probe. Even a test-only edit changes the source receipt.
+Build a [fresh seed on Intel](README-bootstrap.md#rebuild-on-an-intel-mac)
+from a trusted compiler package and run the manual qualifier below, or use a
+matching full export from the [Devin workflow](../.github/workflows/devin-sonoma-transfer.yml)
+with [its receiver](DEVIN-14.8.2-TRANSFER.md). The receiver accepts a later
+`--qualify-commit` only when every compiler and IR input matches.
+
+## Historical main transfer: 32 patches, not the Devin port
 
 The pinned producer [completed successfully](https://github.com/fassivemruzzfan/native-kit/actions/runs/51806805240).
 Download the [original Actions transfer ZIP](https://github.com/fassivemruzzfan/native-kit/actions/runs/51806805240/artifacts/17859710162) from an already signed-in GitHub browser (or transfer that exact ZIP from another device). Its published SHA256 is `3352317b1c2438354cd4eb408bebd644503b7575858e261de08f2a4342e9d28a`, 165,734,447 bytes. The source tree is `c01988f3775b52c1413eac1387fc2f089a0ba217`. No GitHub token or runner registration is needed by the launcher. Actions artifacts expire; this link is a bootstrap input, **not a runnable compiler release**.
@@ -39,8 +49,8 @@ sudo, paid CI or automatic package installation is performed by these commands.
 # Checks host identity ONLY, does not run the port or produce a success receipt.
 python3 -B compiler/qualify_sonoma_1482.py --check-host
 
-# Use a trusted transfer for this exact checkout/patch queue, from bootstrap.sh
-# emit-linux (IR) or cross-arm (Intel seed). Keep its SHA256SUMS.txt adjacent.
+# Use an exact matching transfer from bootstrap.sh emit-linux (IR),
+# seed-intel or cross-arm (seed). Keep its SHA256SUMS.txt adjacent.
 # Use a NEW path OUTSIDE this checkout for each full run.
 python3 -B compiler/qualify_sonoma_1482.py \
   /absolute/transfer/blood-x86_64-ir.tar.gz /absolute/work/native-kit-14.8.2-run-1
@@ -54,6 +64,15 @@ prefix. It uses that installation for the C ABI and relocated-IR probes, the
 entire `make verify` SDK suite, exported SDK ZIP clients, direct-build cold/warm/
 patch/last-good and cache controls, selected tests, and the pinned upstream core
 compiler/ownership test selections. The compiler corpus loads the test-bearing upstream source once, then runs each suite on that exact frozen head. The current independent parser roster requires **2,544 direct declarations**: query 875, store 166, ARM/Intel Darwin backend 82, x64 backend 129, ownership 1,188, query-v2 driver 99, std core 4 and the upstream std service-wiring regression 1. Focused runs are split at file boundaries (up to 160 direct tests); only the upstream ownership run requests all reaching callers. Every required name and complete uncached observation is checked. Optional transitive foreign-OS exclusions are reported by the compiler. These are declarations whose bodies ran, not proof that OS/architecture-guarded assertions for a different platform ran on Intel.
+
+The installed compiler also builds an ordinary upstream `--export-rt` executable and two
+`--emit dylib --state-type app.State` plugin versions in both dev and release modes.
+Each running host loads both versions, preserves its state across them (10 → 11 → 14),
+and checks shared runtime thread identity and allocation behavior. A changed layout must
+produce a different state ABI sidecar, and this incompatible plugin is not loaded. This
+is explicit host-driven reload, not an automatic file watcher or the C SDK `cdylib`.
+`compiler/test-hot-reload.py` can run this focused check against an installed package;
+its separate `--linux-reference` mode cannot satisfy the native qualification.
 
 The final Mach-O inventory is not a claim
 that every future API or every platform-specific upstream test was exercised.
@@ -70,7 +89,11 @@ separately enabled and tested for public use.
 Only after **every** mandatory stage passes does the runner write
 `WORK/qualification.json` with host build, fork/patch identity, completed stages,
 upstream test counts, and hashes for the tested archives/logs/selected evidence.
-Archives are in `WORK/release/` and per-stage diagnostics in `WORK/logs/`.
+A completed `WORK/release/` is self-contained: it holds the compiler tarball,
+SDK ZIP and its checksum sidecar, the exact standalone `install-intel.py` tested
+by the gate, and `SHA256SUMS.txt`. From that folder, follow the
+[download/install steps](README-bootstrap.md#install-the-downloaded-compiler-on-an-intel-mac);
+no source checkout is needed. Per-stage diagnostics are in `WORK/logs/`.
 On failure the work and first failed stage are retained, but there is no final
 qualification report. Nothing is automatically uploaded. Full logs may contain
 local paths; inspect them before sharing.
@@ -81,7 +104,11 @@ requires the [current user's logged-in Quartz console session](https://developer
 loads only a generated loopback page in a transparent window, checks that this
 window does not take focus, decodes its red/blue PNG independently, and checks
 a committed IndexedDB marker after restarting the host. A second fresh named
-profile and an ephemeral one must not see it. The check deletes only its own
+profile and an ephemeral one must not see it. The check removes the writer and
+reopens that same test UUID at the same origin in a fresh process: its marker
+must now be absent. Both temporary profiles are then removed. Each removal
+initializes WebKit with an ephemeral configuration without opening a window or
+enumerating profiles. The check deletes only its own
 random [WebKit named data stores](https://webkit.org/blog/14423/building-profiles-with-new-webkit-api/)
 and does not ask for screen-recording access, open another app's windows, or
 inspect login data. Run it separately on the target with:

@@ -225,6 +225,7 @@ def main():
         demand(platform.system()=="Darwin" and platform.machine()=="x86_64","native execution requires an Intel Mac")
         xlate=subprocess.run(["sysctl","-in","sysctl.proc_translated"],text=True,capture_output=True)
         demand(xlate.stdout.strip()!="1","Rosetta is not a native Intel Mac")
+        os.environ["SDKROOT"] = run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).strip()
     with tempfile.TemporaryDirectory(prefix="blood-ir-transfer-") as tmp:
         base=opts.work_dir.resolve() if opts.work_dir else Path(tmp)
         if opts.work_dir:

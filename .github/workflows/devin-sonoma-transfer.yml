@@ -1,0 +1,81 @@
+name: Devin Intel Sonoma compiler transfer
+on:
+  push:
+    branches: ['devin/1798141856-intel-sonoma']
+    paths:
+      - '.github/workflows/devin-sonoma-transfer.yml'
+      - '.github/sonoma-transfer/verify.py'
+      - 'compiler/bootstrap.sh'
+      - 'compiler/patches/**'
+      - 'compiler/source-receipt.py'
+  workflow_dispatch:
+
+# This public, Linux-only job never executes on a self-hosted Mac or publishes
+# a release. An older PR waiting for a hosted Intel runner cannot block it.
+permissions: {}
+concurrency:
+  group: devin-sonoma-transfer-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  transfer:
+    name: Export and verify Devin Intel IR
+    if: github.repository == 'fassivemruzzfan/native-kit' && github.ref == 'refs/heads/devin/1798141856-intel-sonoma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      BLOOD_THREADS: '1'
+      BLOOD_JOBS: '1'
+      BLOOD_HOST_PROJECTION: '0'
+      COPYFILE_DISABLE: '1'
+    steps:
+      - name: Check out the exact source named by this run
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test source identity and transfer validation
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = 'Linux x86_64'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B compiler/test_source_receipt.py
+          python3 -B -m unittest discover -s .github/sonoma-transfer -p 'test_*.py' -v
+      - name: Export the full patched upstream compiler for Darwin x86_64
+        run: bash compiler/bootstrap.sh emit-linux "$RUNNER_TEMP/devin-export"
+      - name: Check archive, target, shard inventory and reconstructed compiler source
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/devin-export"
+          python3 -B .github/sonoma-transfer/verify.py inspect "$work/transfer" \
+            "$GITHUB_WORKSPACE" "$work/source" "$work/receipt" "$GITHUB_SHA" "$GITHUB_RUN_ID"
+      - name: Upload the verified IR and its checksum
+        id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sonoma-devin-linux-ir-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devin-export/transfer/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload the independently checkable source and transfer receipts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sonoma-devin-receipt-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devin-export/receipt/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Record what this run proves
+        env:
+          ARTIFACT_ID: ${{ steps.transfer.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.transfer.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          {
+            printf 'Linux-only compiler IR for fork commit `%s`.\n\n' "$GITHUB_SHA"
+            printf '[IR archive](https://github.com/%s/actions/runs/%s/artifacts/%s), outer digest: `%s`.\n\n' \
+              "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
+            printf '%s\n' 'This is a bootstrap input. No macOS runtime, compiler self-build or SDK qualification is implied.'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -109,6 +109,12 @@ def exercise(exe, env, work, steps):
                 steps[key] = phase(exe, env, mode, url, profile, token, shot)
                 if mode == 'write':
                     steps['offscreen-pixels'] = pixels(shot,env)
+            # A successful callback alone is not a storage witness. Reopen only
+            # our own writer UUID in a new process on the identical origin;
+            # it must no longer see the marker verified by fresh-reader. This
+            # re-creates a disposable store, so the final cleanup removes it too.
+            steps['remove-writer'] = phase(exe, env, 'remove', a)
+            steps['reopened-without-marker'] = phase(exe, env, 'after-remove', url, a, token, shot)
     finally:
         # Never enumerate existing profiles or call remove on a caller-supplied UUID.
         # Try both disposable stores on failure without hiding the primary diagnostic.

@@ -30,3 +30,16 @@ CodeDirectory and exports; none are loaded. Both the symbol table and the dyld b
 are tested independently. The format check allows weak imports bound to an explicit dependency,
 not implicit host, flat, or global weak lookup. A passing cross-format run does not establish
 that dyld executed these bytes on Intel macOS.
+
+On the actual Intel macOS 14.8.2 CLT, the default Apple linker 1115.7.3
+silently emitted a classic-binding image for the existing dynamic-chain
+negative despite the chained flag. The harness checks the actual output:
+when it is classic, it preserves the first signed image as a diagnostic and
+retries the identical link with Apple's installed `-ld_classic` selector
+(954.16 on the observed host). The second image must contain genuine chained
+fixups and pass signature verification. The original production provider
+verifier must then reject it for the same dynamic-lookup policy as before.
+No classic fallback counts as the chained test, no test is skipped, and the
+alternate linker is not requested when the normal linker already emits
+genuine chained fixups. This changes test generation only, not production
+linking, acceptance policy or deployment.

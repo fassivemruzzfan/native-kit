@@ -100,7 +100,19 @@ static void Open(NSString *key, Object args, NSString *hook, double timeout, Rep
     if (args[@"profile"]) {
         NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:args[@"profile"]];
         if (!uuid) return done(Failure(@"Expected UUID profile"));
-        if (@available(macOS 14, *)) store = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+        if (@available(macOS 14, *)) {
+            // Keep the profile alive while WebKit flushes state after its last tab closes.
+            static NSCache<NSUUID *, WKWebsiteDataStore *> *profiles;
+            if (!profiles) {
+                profiles = [NSCache new];
+                profiles.countLimit = 32;
+            }
+            store = [profiles objectForKey:uuid];
+            if (!store) {
+                store = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+                [profiles setObject:store forKey:uuid];
+            }
+        }
         else return done(Failure(@"Persistent profiles require macOS 14"));
     } else {
         store = WKWebsiteDataStore.nonPersistentDataStore;

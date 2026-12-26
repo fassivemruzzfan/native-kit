@@ -23,6 +23,46 @@ def sha256(path):
     return h.hexdigest()
 
 
+def check_hot_reload_result(report, host, compiler_digest, version):
+    """Bind actual paired plugin/host runs, not a Linux reference or a cdylib compile."""
+    require(report.get("blood_sha256") == compiler_digest and report.get("version") == version and
+            all(report.get("host", {}).get(k) == host[k] for k in ("machine", "version", "build", "vendor")) and
+            report.get("host", {}).get("system") == "Darwin", "hot reload used a different host or compiler")
+    modes = report.get("modes", {})
+    require(set(modes) == {"dev", "release"}, "both dylib modes must actually run")
+    for mode, m in modes.items():
+        images = [m.get(k, "") for k in ("first", "second", "incompatible", "host_sha256")]
+        require(all(isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) for x in images) and
+                len(set(images)) == 4 and m.get("shared_tid") is True and m.get("incompatible_not_loaded") is True and
+                m.get("host_state_values") == [10, 11, 14], mode + ": missing distinct real reload evidence")
+        abis = [m.get(k, {}) for k in ("same_state_abi", "changed_layout_abi")]
+        require(all(a.get("schema") == "blood.hot_state_abi.v3" and 'hash' in a and
+                    isinstance(a['hash'], str) and re.fullmatch(r"[0-9a-f]{32}", a['hash']) for a in abis) and
+                abis[0]['hash'] != abis[1]['hash'], mode + ": missing state layout change witness")
+
+
+def write_distribution_sums(release, expected):
+    """Bind the files tested by the gate, not freshly computed hashes of whatever is present."""
+    manifest = release/"SHA256SUMS.txt"
+    require(not manifest.is_symlink(), "unexpected checksum manifest link")
+    names = {f.name for f in release.iterdir()}
+    require(names - {manifest.name} == set(expected), "wrong files in the release folder")
+    for name, digest in expected.items():
+        path = release/name
+        require(not path.is_symlink() and path.is_file() and sha256(path) == digest,
+                f"changed release payload: {name}")
+    manifest.write_text("".join(f"{expected[name]}  {name}\n" for name in sorted(expected)),
+                        encoding="ascii")
+
+
+def stage_sdk_sidecar(sdk, release, digest):
+    sidecar = sdk.with_name(sdk.name+".sha256")
+    want = f"{digest}  {sdk.name}\n".encode("ascii")
+    require(sidecar.read_bytes() == want, "SDK sidecar must name the exact shipped ZIP and digest")
+    shutil.copyfile(sidecar, release/sidecar.name)
+    return sidecar.name, hashlib.sha256(want).hexdigest()
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -108,10 +148,12 @@ def qualify(transfer, out, host):
           "THIRD-PARTY-NOTICES.md", "UPSTREAM_REV"])
     # The installer and later archive round-trip both require the checksum now,
     # not only after final qualification. This hashes the exact just-built tar.
-    compiler_archive_sha = sha256(tar)
-    (release/"SHA256SUMS.txt").write_text(f"{compiler_archive_sha}  {tar.name}\n")
+    installer = release/"install-intel.py"
+    shutil.copyfile(here/installer.name, installer)
+    artifacts = {tar.name: sha256(tar), installer.name: sha256(here/installer.name)}
+    write_distribution_sums(release, artifacts)
     installed = out/"installed"; blood = installed/"blood"
-    stage("install-exact-compiler-archive", [sys.executable, "-B", here/"install-intel.py", tar, installed])
+    stage("install-exact-compiler-archive", [sys.executable, "-I", "-B", installer, tar, installed])
     require(sha256(built/"blood") == sha256(blood) and sha256(built/"blood-dev") == sha256(installed/"blood-dev"),
             "installed compiler differs from the packaged native self-build")
     env.update(BLOOD=str(blood), BLOOD_STD_STORE=str(installed/"std-store"), PATH=str(installed)+os.pathsep+env["PATH"])
@@ -125,6 +167,10 @@ def qualify(transfer, out, host):
                 for row in profiles.values()) for profiles in san_report["modes"].values()),
             "sanitizer subset did not qualify all six mode/profile pairs with the installed compiler")
     stage("installed-native-compiler-abi", ["bash", here/"test-native-abi.sh"])
+    hot_dir = out/"paired-hot-reload"
+    stage("installed-upstream-paired-hot-reload", [sys.executable, "-B", here/"test-hot-reload.py", blood, hot_dir])
+    hot_report = hot_dir/"hot-reload-results.json"
+    check_hot_reload_result(json.loads(hot_report.read_text()), host, sha256(blood), version)
     clang = subprocess.check_output(["/usr/bin/xcrun", "--find", "clang"], env=env, text=True).strip()
     stage("relocate-and-execute-sdk-ir", [sys.executable, "-B", here/"test-portable-ir.py", "--blood", blood,
                                          "--clang", clang, "--kit", kit, "--native-execute"])
@@ -141,7 +187,10 @@ def qualify(transfer, out, host):
     sdk = kit/"dist/BloodNativeKit-macos-x86_64.zip"
     stage("final-sdk-checksum", ["/usr/bin/shasum", "-a", "256", "-c", sdk.name+".sha256"], cwd=sdk.parent)
     shutil.copyfile(sdk, release/sdk.name)
-    require(sha256(sdk) == sha256(release/sdk.name), "published SDK archive bytes differ from tested archive")
+    artifacts[sdk.name] = sha256(sdk)
+    require(artifacts[sdk.name] == sha256(release/sdk.name), "published SDK archive bytes differ from tested archive")
+    sidecar_name, sidecar_sha = stage_sdk_sidecar(sdk, release, artifacts[sdk.name])
+    artifacts[sidecar_name] = sidecar_sha
     stage("extracted-sdk-clients", [sys.executable, "-B", kit/"tests/sdk.py", release/sdk.name])
     # This re-extracts the exact archive outside its checkout and exercises packaged std, TOML,
     # PGO, ThinLTO, LLVM refusal/cache isolation, direct cold/warm/patch/last-good, provider and worker gates.
@@ -193,17 +242,18 @@ def qualify(transfer, out, host):
     require(inner and "resident-assertion-once/children.tsv" in inner and
             "real-resident-cohort/backend.runner" in inner and "tape-replay-fails/stdout" in inner,
             "selected-test evidence missing before final publication")
-    require(sha256(tar) == compiler_archive_sha, "compiler release archive changed after native installation and round-trip")
+    write_distribution_sums(release, artifacts)
+    stage("verify-shippable-download", ["/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS.txt"], cwd=release)
     report = dict(format="native-kit-sonoma-14.8.2-qualification-v1", started=start, ended=now(), host=host,
                   fork_commit=rev, compiler_source=json.loads(source.read_text()), compiler_version=version,
                   upstream_core_counts=counts, input={"name": transfer.name, "sha256": sha256(transfer)},
-                  artifacts={p.name: sha256(p) for p in (tar, release/sdk.name)}, stages=ledger,
+                  artifacts=artifacts, stages=ledger,
                   selected_witness_sha256=inner, toolchain_probe_sha256=sha256(out/"toolchain-probes.json"),
                   webkit_runtime_sha256=sha256(out/"webkit-runtime.json"),
                   direct_program_imports_sha256=sha256(direct_imports),
                   sanitizer_subset_sha256=sha256(sanitizers),
+                  paired_hot_reload_sha256=sha256(hot_report),
                   direct_policy="BLOOD_EXPERIMENTAL_MACX64_DIRECT=1; explicit acceptance only")
-    (release/"SHA256SUMS.txt").write_text("".join(f"{v}  {k}\n" for k,v in report["artifacts"].items()))
     # Incomplete/killed writes cannot leave a final success file.
     pending = out/".qualification.pending"
     pending.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n"); pending.rename(out/"qualification.json")
